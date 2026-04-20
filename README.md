@@ -59,7 +59,9 @@ python scripts/convert_minneapple.py \
 python scripts/train.py --data data/yolo/data.yaml --epochs 30 --batch 8 --device 0
 ```
 
-Best weights land at `runs/apple/yolo11n_minneapple/weights/best.pt`.
+Best weights land at `runs/detect/runs/apple/yolo11n_minneapple/weights/best.pt`.
+A ready-to-use checkpoint is already shipped at `models/apple_yolo11n.pt`
+(10 epochs, val mAP50 ≈ 0.77 on MinneApple).
 
 ## 4. Batch inference on your own images
 
@@ -67,7 +69,7 @@ Point it at a folder (recursive) of 3 000–4 000 apple-tree images:
 
 ```bash
 python scripts/predict.py \
-    --weights runs/apple/yolo11n_minneapple/weights/best.pt \
+    --weights models/apple_yolo11n.pt \
     --source  path/to/your/images \
     --out     runs/predict \
     --save-images

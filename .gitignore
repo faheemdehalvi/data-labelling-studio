@@ -9,9 +9,9 @@ data/detection/
 data/yolo/
 data/raw/
 runs/
-models/*.pt
+# track the shipped fine-tuned weights but ignore other .pt files
 *.pt
-!yolo11n.pt.placeholder
+!models/apple_yolo11n.pt
 
 # os / editor
 .DS_Store
