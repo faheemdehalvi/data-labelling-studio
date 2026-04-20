@@ -204,16 +204,33 @@ function boxToPx(b) {
   };
 }
 
+function confidenceColor(conf) {
+  // null/undefined (user-drawn): neutral accent. otherwise bucket by threshold.
+  if (conf == null) return { stroke: "#e34b3a", fill: "rgba(227,75,58,0.08)", level: "user" };
+  if (conf >= 0.70)  return { stroke: "#2d9c5a", fill: "rgba(45,156,90,0.10)",  level: "high" };
+  if (conf >= 0.40)  return { stroke: "#e0a93a", fill: "rgba(224,169,58,0.12)", level: "medium" };
+  return                     { stroke: "#e34b3a", fill: "rgba(227,75,58,0.14)", level: "low" };
+}
+
 function drawBoxes() {
   const c = $("reviewCanvas");
   const ctx = c.getContext("2d");
   ctx.clearRect(0, 0, c.width, c.height);
-  state.boxes.forEach((b, i) => {
+  // sort low→high so low-conf renders first, high on top (== more visible)
+  const order = state.boxes
+    .map((b, i) => ({ b, i, conf: b.conf == null ? 2 : b.conf }))
+    .sort((a, z) => a.conf - z.conf);
+  let low = 0, med = 0, high = 0;
+  order.forEach(({ b, i }) => {
     const { x, y, width, height } = boxToPx(b);
     const isSel = i === state.selected;
+    const col = confidenceColor(b.conf);
+    if      (col.level === "high")   high++;
+    else if (col.level === "medium") med++;
+    else if (col.level === "low")    low++;
     ctx.lineWidth = isSel ? 3 : 2;
-    ctx.strokeStyle = isSel ? "#2d9c5a" : "#e34b3a";
-    ctx.fillStyle = isSel ? "rgba(45,156,90,0.15)" : "rgba(227,75,58,0.08)";
+    ctx.strokeStyle = isSel ? "#38bdf8" : col.stroke;
+    ctx.fillStyle = isSel ? "rgba(56,189,248,0.18)" : col.fill;
     if (b.shape === "circle") {
       const cx = x + width / 2, cy = y + height / 2;
       const r = Math.min(width, height) / 2;
@@ -239,7 +256,10 @@ function drawBoxes() {
   });
   const nc = state.boxes.filter(b => b.shape === "circle").length;
   const nb = state.boxes.length - nc;
-  $("boxCount").textContent = `${nb} boxes · ${nc} circles`;
+  const total = state.boxes.length;
+  $("boxCount").textContent =
+    `${nb} box · ${nc} circle · ${total} total  ` +
+    `(H:${high} M:${med} L:${low})`;
 }
 
 /* ---- mouse interaction ---- */
@@ -483,7 +503,15 @@ function wire() {
   $("resetBtn").addEventListener("click", reset);
   $("filter").addEventListener("change", e => { state.filter = e.target.value; renderGrid(); });
   $("sort").addEventListener("change", e => { state.sort = e.target.value; renderGrid(); });
-  $("reviewModeBtn").addEventListener("click", () => { if (state.results.length) openReview(state.results[0].stem); });
+  $("reviewModeBtn").addEventListener("click", async () => {
+    if (!state.results.length) return;
+    // active-learning: start with the highest-priority unreviewed image
+    try {
+      const r = await fetch(`/api/jobs/${state.jobId}/next-image`);
+      if (r.ok) { const j = await r.json(); if (j.stem) { openReview(j.stem); return; } }
+    } catch {}
+    openReview(state.results[0].stem);
+  });
 
   document.querySelectorAll(".tab").forEach(t => t.addEventListener("click", () => {
     if (t.dataset.view === "review" && state.results.length) openReview(state.results[state.reviewIdx || 0].stem);

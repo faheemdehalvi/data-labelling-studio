@@ -4,5 +4,6 @@ Pillow>=10.0
 fastapi>=0.115
 uvicorn[standard]>=0.30
 python-multipart>=0.0.9
+sqlalchemy>=2.0
 # install torch with CUDA separately for your GPU, e.g.:
 #   pip install --index-url https://download.pytorch.org/whl/cu121 torch torchvision

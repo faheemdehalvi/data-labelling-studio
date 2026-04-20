@@ -38,28 +38,49 @@ from PIL import Image, ImageDraw
 from pydantic import BaseModel
 
 REPO = Path(__file__).resolve().parent.parent
-# Prefer the segmentation-trained weights (→ precise circles via min-enclosing-circle
-# on predicted masks). Fall back to the earlier bbox-only weights if seg is absent.
+# Legacy fallbacks if the registry is empty (fresh clone with no DB yet).
 SEG_WEIGHTS = REPO / "models" / "apple_yolo11n_seg.pt"
 DET_WEIGHTS = REPO / "models" / "apple_yolo11n.pt"
-WEIGHTS = SEG_WEIGHTS if SEG_WEIGHTS.exists() else DET_WEIGHTS
 JOBS_ROOT = REPO / "runs" / "webapp"
 JOBS_ROOT.mkdir(parents=True, exist_ok=True)
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
 MAX_IMAGES = 3500
+DEFAULT_SPECIMEN = "apple"
 
-app = FastAPI(title="Apple Bounding-Box Labeler")
-_model = None
+app = FastAPI(title="Bounding-Circle Labeler")
+
+# Initialise the registry DB on import (idempotent) and auto-backfill legacy weights.
+from app.registry import backfill_existing, get as registry_get, init_db, latest as registry_latest
+from app.routes_registry import router as registry_router
+init_db()
+backfill_existing()
+
+_model_cache: dict[tuple[str, int | None], object] = {}
 
 
-def get_model():
-    global _model
-    if _model is None:
-        if not WEIGHTS.exists():
-            raise RuntimeError(f"weights not found at {WEIGHTS}")
+def resolve_weights(specimen: str = DEFAULT_SPECIMEN, version: int | None = None) -> Path:
+    """Return the weights path for a specimen/version, resolving via registry first."""
+    mv = registry_get(specimen, version) if version is not None else registry_latest(specimen)
+    if mv is not None:
+        p = Path(mv["weights_path"])
+        if not p.is_absolute():
+            p = REPO / p
+        if p.exists():
+            return p
+    # fallback for a fresh clone with no registry rows yet
+    if SEG_WEIGHTS.exists():
+        return SEG_WEIGHTS
+    if DET_WEIGHTS.exists():
+        return DET_WEIGHTS
+    raise RuntimeError(f"no weights registered for specimen {specimen!r}")
+
+
+def get_model(specimen: str = DEFAULT_SPECIMEN, version: int | None = None):
+    key = (specimen, version)
+    if key not in _model_cache:
         from ultralytics import YOLO
-        _model = YOLO(str(WEIGHTS))
-    return _model
+        _model_cache[key] = YOLO(str(resolve_weights(specimen, version)))
+    return _model_cache[key]
 
 
 def job_dir(job_id: str) -> Path:
@@ -353,6 +374,34 @@ def list_images(job_id: str, limit: int = 3500, offset: int = 0) -> dict:
     return {"total": total, "offset": offset, "limit": limit, "items": items}
 
 
+@app.get("/api/jobs/{job_id}/priority")
+def job_priority(job_id: str, limit: int = 50) -> dict:
+    """Active-learning ranking: unreviewed images sorted by review priority."""
+    from app.active_learning import rank_images
+    p = job_dir(job_id)
+    reviews = load_reviews(job_id)
+    imgs = sorted(x for x in (p / "images").iterdir() if x.suffix.lower() in IMG_EXTS)
+    items = [{"name": img.name, "stem": img.stem,
+              "reviewed": bool(reviews.get(img.stem, False))} for img in imgs]
+    ranked = rank_images(items, lambda stem: load_shapes(p, stem))
+    return {"total": len(ranked), "items": ranked[:limit]}
+
+
+@app.get("/api/jobs/{job_id}/next-image")
+def job_next_image(job_id: str) -> dict:
+    """Highest-priority unreviewed image (or 404 if none remain)."""
+    from app.active_learning import next_image
+    p = job_dir(job_id)
+    reviews = load_reviews(job_id)
+    imgs = sorted(x for x in (p / "images").iterdir() if x.suffix.lower() in IMG_EXTS)
+    items = [{"name": img.name, "stem": img.stem,
+              "reviewed": bool(reviews.get(img.stem, False))} for img in imgs]
+    nxt = next_image(items, lambda stem: load_shapes(p, stem))
+    if nxt is None:
+        raise HTTPException(404, "all images reviewed")
+    return nxt
+
+
 @app.get("/api/jobs/{job_id}/annotated/{name}")
 def get_annotated(job_id: str, name: str):
     p = job_dir(job_id) / "annotated" / name
@@ -382,6 +431,7 @@ def save_boxes(job_id: str, stem: str, payload: BoxesPayload) -> dict:
     p = job_dir(job_id)
     if image_path_for_stem(p, stem) is None:
         raise HTTPException(404, f"image {stem} not found")
+    n_before = len(load_shapes(p, stem))
     shapes: list[dict] = []
     lines: list[str] = []
     for b in payload.boxes:
@@ -405,15 +455,57 @@ def save_boxes(job_id: str, stem: str, payload: BoxesPayload) -> dict:
     (p / "labels" / f"{stem}.txt").write_text("\n".join(lines))
     shapes_path(p, stem).write_text(json.dumps(shapes, indent=2))
     redraw_annotated(p, stem)
+    from app.metrics import append_event
+    append_event(p, "review", {
+        "stem": stem, "n_shapes_before": n_before, "n_shapes_after": len(shapes),
+        "n_circles": sum(1 for s in shapes if s["shape"] == "circle"),
+    })
     return {"stem": stem, "n_boxes": len(lines), "n_circles": sum(1 for s in shapes if s["shape"] == "circle")}
 
 
 @app.post("/api/jobs/{job_id}/review/{stem}")
-def mark_reviewed(job_id: str, stem: str) -> dict:
+def mark_reviewed(job_id: str, stem: str, bg: BackgroundTasks) -> dict:
     reviews = load_reviews(job_id)
     reviews[stem] = True
     save_reviews(job_id, reviews)
-    return {"stem": stem, "reviewed": True}
+
+    # Auto-trigger an incremental fine-tune when we cross a threshold.
+    meta = load_meta(job_id)
+    last = meta.get("last_incremental_at", 0)
+    from app.incremental_trainer import INCREMENTAL_EVERY_N, should_trigger
+    reviewed_count = sum(1 for v in reviews.values() if v)
+    triggered = False
+    if should_trigger(reviews, last_threshold=last, every_n=INCREMENTAL_EVERY_N):
+        specimen = meta.get("specimen", DEFAULT_SPECIMEN)
+        meta["last_incremental_at"] = reviewed_count
+        save_meta(job_id, meta)
+        bg.add_task(_run_incremental, job_id, specimen)
+        triggered = True
+    return {"stem": stem, "reviewed": True, "reviewed_count": reviewed_count,
+            "incremental_triggered": triggered}
+
+
+def _run_incremental(job_id: str, specimen: str) -> None:
+    from app.incremental_trainer import update_model
+    p = job_dir(job_id)
+    reviews = load_reviews(job_id)
+    meta = load_meta(job_id)
+    try:
+        result = update_model(job_id, p, reviews, specimen=specimen)
+        meta["last_incremental_result"] = result
+        _model_cache.clear()
+        from app.metrics import append_event
+        if result.get("registered"):
+            append_event(p, "incremental", {
+                "specimen": specimen,
+                "from_v": result.get("parent_version"),
+                "to_v": result.get("version"),
+                "box_mAP50": result.get("metrics", {}).get("box_mAP50"),
+                "mask_mAP50": result.get("metrics", {}).get("mask_mAP50"),
+            })
+    except Exception as e:  # noqa: BLE001
+        meta["last_incremental_result"] = {"registered": False, "error": str(e)}
+    save_meta(job_id, meta)
 
 
 @app.delete("/api/jobs/{job_id}/review/{stem}")
@@ -422,6 +514,38 @@ def unmark_reviewed(job_id: str, stem: str) -> dict:
     reviews.pop(stem, None)
     save_reviews(job_id, reviews)
     return {"stem": stem, "reviewed": False}
+
+
+@app.post("/api/jobs/{job_id}/incremental")
+def incremental_trigger(job_id: str, bg: BackgroundTasks) -> dict:
+    """Manually kick an incremental fine-tune on the current reviewed set."""
+    meta = load_meta(job_id)
+    specimen = meta.get("specimen", DEFAULT_SPECIMEN)
+    bg.add_task(_run_incremental, job_id, specimen)
+    meta["last_incremental_result"] = {"status": "running"}
+    save_meta(job_id, meta)
+    return {"specimen": specimen, "status": "queued"}
+
+
+@app.get("/api/jobs/{job_id}/incremental")
+def incremental_status(job_id: str) -> dict:
+    meta = load_meta(job_id)
+    return meta.get("last_incremental_result") or {"status": "idle"}
+
+
+@app.get("/api/jobs/{job_id}/metrics")
+def job_metrics(job_id: str) -> dict:
+    """Dashboard data: per-job labeling speed, correction rate, model history."""
+    from app.metrics import read_events, summarise
+    p = job_dir(job_id)
+    meta = load_meta(job_id)
+    reviews = load_reviews(job_id)
+    reviewed = sum(1 for v in reviews.values() if v)
+    events = read_events(p)
+    summary = summarise(events, reviewed=reviewed, total=meta.get("total", 0))
+    summary["job_id"] = job_id
+    summary["specimen"] = meta.get("specimen", DEFAULT_SPECIMEN)
+    return summary
 
 
 # --- downloads ---------------------------------------------------------
@@ -513,5 +637,7 @@ def delete_job(job_id: str) -> dict:
     shutil.rmtree(p)
     return {"deleted": job_id}
 
+
+app.include_router(registry_router)
 
 app.mount("/", StaticFiles(directory=str(Path(__file__).parent / "static"), html=True), name="static")

@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Labeling Metrics</title>
+<link rel="stylesheet" href="styles.css" />
+<style>
+  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 14px; margin-top: 16px; }
+  .kpi { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+  .kpi .n { font-size: 28px; font-weight: 600; }
+  .kpi .l { color: var(--muted); font-size: 12px; margin-top: 4px; }
+  .bar-outer { height: 10px; background: var(--panel); border: 1px solid var(--border); border-radius: 5px; overflow: hidden; margin-top: 6px; }
+  .bar-inner { height: 100%; background: var(--accent-2); }
+  table { width: 100%; border-collapse: collapse; margin-top: 14px; font-size: 13px; }
+  th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 500; }
+  input { background: var(--panel); border: 1px solid var(--border); color: var(--fg); padding: 6px 10px; border-radius: 6px; width: 240px; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Labeling metrics</h1>
+    <div class="sub">per-job KPIs, correction rate, incremental model history</div>
+  </div>
+  <nav class="nav">
+    <a class="tab" href="/">Labeler</a>
+    <a class="tab active" href="/dashboard.html">Dashboard</a>
+  </nav>
+</header>
+<section>
+  <label class="muted">Job ID <input id="jobId" placeholder="e.g. a1b2c3…"></label>
+  <button id="load" class="btn">Load</button>
+  <div id="out"></div>
+</section>
+<script>
+const $ = (id) => document.getElementById(id);
+async function load() {
+  const id = $("jobId").value.trim();
+  if (!id) return;
+  const r = await fetch(`/api/jobs/${id}/metrics`);
+  if (!r.ok) { $("out").innerHTML = `<p class="muted">no metrics for ${id}</p>`; return; }
+  const m = await r.json();
+  const pct = m.progress_pct;
+  $("out").innerHTML = `
+    <div class="cards">
+      <div class="kpi"><div class="n">${m.reviewed}/${m.total}</div><div class="l">reviewed</div>
+        <div class="bar-outer"><div class="bar-inner" style="width:${pct}%"></div></div></div>
+      <div class="kpi"><div class="n">${m.mean_seconds_per_review}s</div><div class="l">avg time per review</div></div>
+      <div class="kpi"><div class="n">${(m.correction_rate*100).toFixed(0)}%</div><div class="l">correction rate</div></div>
+      <div class="kpi"><div class="n">${m.accepted_shapes}</div><div class="l">shapes accepted as-is ("effort saved")</div></div>
+      <div class="kpi"><div class="n">${m.n_incrementals}</div><div class="l">incremental updates</div></div>
+      <div class="kpi"><div class="n">${m.specimen}</div><div class="l">specimen</div></div>
+    </div>
+    <h3 style="margin-top:24px">Model history</h3>
+    ${m.model_history.length === 0 ? '<p class="muted">no incremental updates yet</p>' :
+      `<table><thead><tr><th>at</th><th>from</th><th>to</th><th>box mAP50</th><th>mask mAP50</th></tr></thead>
+       <tbody>${m.model_history.map(h =>
+         `<tr><td>${h.at}</td><td>v${h.from_v}</td><td>v${h.to_v}</td>
+              <td>${h.box_mAP50?.toFixed(3) ?? ''}</td><td>${h.mask_mAP50?.toFixed(3) ?? ''}</td></tr>`
+       ).join('')}</tbody></table>`}
+  `;
+}
+$("load").addEventListener("click", load);
+$("jobId").addEventListener("keydown", e => { if (e.key === "Enter") load(); });
+// auto-load if ?job=<id>
+const q = new URLSearchParams(location.search).get("job");
+if (q) { $("jobId").value = q; load(); }
+</script>
+</body>
+</html>
