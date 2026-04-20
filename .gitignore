@@ -1,0 +1,19 @@
+__pycache__/
+*.pyc
+.venv/
+.env
+
+# dataset + artifacts (too big for git)
+data/detection.tar.gz
+data/detection/
+data/yolo/
+data/raw/
+runs/
+models/*.pt
+*.pt
+!yolo11n.pt.placeholder
+
+# os / editor
+.DS_Store
+.idea/
+.vscode/
