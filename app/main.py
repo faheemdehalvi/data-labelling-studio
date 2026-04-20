@@ -31,6 +31,7 @@ import zipfile
 from pathlib import Path
 from typing import Literal
 
+import numpy as np
 from fastapi import BackgroundTasks, FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -669,6 +670,201 @@ def delete_job(job_id: str) -> dict:
     p = job_dir(job_id)
     shutil.rmtree(p)
     return {"deleted": job_id}
+
+
+# --- assisted labeling (sequential + active learning) ---------------
+class AssistedSubmit(BaseModel):
+    stem: str
+    boxes: list[Shape]
+
+
+@app.post("/api/jobs/{job_id}/assisted/start")
+def assisted_start(job_id: str) -> dict:
+    """Initialize sequential labeling session. Returns first image."""
+    meta = load_meta(job_id)
+    if meta["status"] != "done":
+        raise HTTPException(400, "job must be done with initial detection first")
+    
+    p = job_dir(job_id)
+    reviews = load_reviews(job_id)
+    
+    # Create assisted session metadata
+    session_meta = {
+        "session_id": uuid.uuid4().hex[:12],
+        "mode": "assisted",
+        "created_at": str(Path(__file__).resolve()),
+        "max_images": 100,
+        "labeled_count": 0,
+        "last_model_update": 0,
+        "learning_threshold": 10,  # retrain every N labeled images
+    }
+    (p / "assisted_session.json").write_text(json.dumps(session_meta, indent=2))
+    
+    # Get first unlabeled image
+    imgs = sorted(x for x in (p / "images").iterdir() if x.suffix.lower() in IMG_EXTS)
+    unreviewed = [img for img in imgs if img.stem not in reviews or not reviews[img.stem]]
+    
+    if not unreviewed:
+        raise HTTPException(400, "all images already labeled")
+    
+    first_img = unreviewed[0]
+    shapes = load_shapes(p, first_img.stem)
+    
+    return {
+        "session_id": session_meta["session_id"],
+        "image": {
+            "stem": first_img.stem,
+            "name": first_img.name,
+            "index": 1,
+            "total": min(len(unreviewed), 100),
+        },
+        "predictions": shapes,  # initial model predictions (user confirms/edits)
+        "progress": {
+            "labeled": 0,
+            "remaining": min(len(unreviewed) - 1, 99),
+            "percent": 0,
+        }
+    }
+
+
+@app.post("/api/jobs/{job_id}/assisted/submit")
+def assisted_submit(job_id: str, payload: AssistedSubmit) -> dict:
+    """User labels image → save → return next image with predictions."""
+    stem = payload.stem
+    boxes = payload.boxes
+    
+    meta = load_meta(job_id)
+    p = job_dir(job_id)
+    reviews = load_reviews(job_id)
+    
+    # Save user's labels
+    boxes_payload = BoxesPayload(boxes=boxes)
+    save_boxes(job_id, stem, boxes_payload)
+    
+    # Mark as reviewed
+    reviews[stem] = True
+    save_reviews(job_id, reviews)
+    
+    # Update session
+    session_file = p / "assisted_session.json"
+    if session_file.exists():
+        session = json.loads(session_file.read_text())
+        session["labeled_count"] += 1
+        session_file.write_text(json.dumps(session, indent=2))
+    
+    # Get all unreviewed images
+    imgs = sorted(x for x in (p / "images").iterdir() if x.suffix.lower() in IMG_EXTS)
+    unreviewed = [img for img in imgs if img.stem not in reviews or not reviews[img.stem]]
+    
+    labeled_so_far = sum(1 for v in reviews.values() if v)
+    
+    # Optionally retrain model (every N images)
+    if labeled_so_far % 10 == 0 and labeled_so_far > 0:
+        from app.incremental_trainer import update_model
+        try:
+            update_model(job_id, p, reviews, specimen=meta.get("specimen", DEFAULT_SPECIMEN))
+            _model_cache.clear()
+        except Exception:
+            pass  # training error doesn't block labeling
+    
+    if not unreviewed:
+        return {
+            "completed": True,
+            "message": f"All {labeled_so_far} images labeled!",
+            "progress": {
+                "labeled": labeled_so_far,
+                "remaining": 0,
+                "percent": 100,
+            }
+        }
+    
+    # Get next image
+    next_img = unreviewed[0]
+    # Use fresh model if available
+    model = get_model(meta.get("specimen", DEFAULT_SPECIMEN))
+    
+    # Predict boxes for next image
+    img_path = image_path_for_stem(p, next_img.stem)
+    if img_path:
+        try:
+            import cv2
+            import torch
+            device = 0 if torch.cuda.is_available() else "cpu"
+            result = model.predict(source=str(img_path), conf=meta["conf"], iou=meta["iou"],
+                                   imgsz=640, device=device, verbose=False)[0]
+            
+            is_seg = getattr(model, "task", "") == "segment"
+            predictions = []
+            if result.boxes is not None and len(result.boxes) > 0:
+                xyxy = result.boxes.xyxy.cpu().numpy()
+                confs = result.boxes.conf.cpu().numpy()
+                classes = result.boxes.cls.cpu().numpy().astype(int)
+                H, W = result.orig_shape
+                polys = result.masks.xy if (is_seg and result.masks is not None) else [None] * len(xyxy)
+                
+                for (x1, y1, x2, y2), c, cls, poly in zip(xyxy, confs, classes, polys):
+                    if poly is not None and len(poly) >= 3:
+                        (ccx, ccy), radius = cv2.minEnclosingCircle(poly.astype(np.float32))
+                        cx_px, cy_px, r_px = float(ccx), float(ccy), float(radius)
+                    else:
+                        cx_px = (x1 + x2) / 2
+                        cy_px = (y1 + y2) / 2
+                        r_px = min(x2 - x1, y2 - y1) / 2
+                    
+                    predictions.append({
+                        "shape": "circle",
+                        "cls": int(cls),
+                        "cx": cx_px / W,
+                        "cy": cy_px / H,
+                        "w": 2 * r_px / W,
+                        "h": 2 * r_px / H,
+                        "conf": float(c),
+                    })
+        except Exception:
+            predictions = []  # fallback to empty
+    else:
+        predictions = []
+    
+    return {
+        "completed": False,
+        "image": {
+            "stem": next_img.stem,
+            "name": next_img.name,
+            "index": labeled_so_far + 1,
+            "total": min(len(imgs), 100),
+        },
+        "predictions": predictions,
+        "progress": {
+            "labeled": labeled_so_far,
+            "remaining": len(unreviewed) - 1,
+            "percent": min(100, int(100 * labeled_so_far / 100)),
+        }
+    }
+
+
+@app.get("/api/jobs/{job_id}/assisted/status")
+def assisted_status(job_id: str) -> dict:
+    """Get current session status."""
+    p = job_dir(job_id)
+    session_file = p / "assisted_session.json"
+    
+    if not session_file.exists():
+        raise HTTPException(404, "no assisted session")
+    
+    session = json.loads(session_file.read_text())
+    reviews = load_reviews(job_id)
+    imgs = sorted(x for x in (p / "images").iterdir() if x.suffix.lower() in IMG_EXTS)
+    
+    labeled = sum(1 for v in reviews.values() if v)
+    unreviewed = [img for img in imgs if img.stem not in reviews or not reviews[img.stem]]
+    
+    return {
+        "session_id": session["session_id"],
+        "labeled": labeled,
+        "remaining": len(unreviewed),
+        "total_images": len(imgs),
+        "percent": int(100 * labeled / min(len(imgs), 100)),
+    }
 
 
 app.include_router(registry_router)

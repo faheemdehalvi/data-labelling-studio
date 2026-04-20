@@ -1,27 +1,100 @@
-/* ----------------------------------------------------------------------
-   Apple Bounding-Box Labeler — gallery + review editor
-   ---------------------------------------------------------------------- */
-
+// 🍎 Data Labeling Studio - Unified Application
 const state = {
   jobId: null,
   queued: [],
   uploaded: 0,
-  results: [],         // [{name, stem, n_boxes, annotated, reviewed}]
+  results: [],
   filter: "all",
   sort: "name",
-  view: "gallery",     // "gallery" | "review"
-  reviewIdx: 0,
-  boxes: [],           // current shapes in normalized coords: {shape, cls, cx, cy, w, h, conf}
-  selected: -1,
-  dirty: false,
-  imgSize: { w: 0, h: 0 },
-  drawMode: "circle",  // "box" | "circle" (circles give precise size — default)
+  view: "gallery",
+  currentImage: null,
+  predictions: [],
+  shapes: [],
+  tool: "circle",
+  isDrawing: false,
+  drawStart: null,
+  undoStack: [],
+  redoStack: [],
 };
 
 const $ = (id) => document.getElementById(id);
 
-/* ---------------- Upload + job lifecycle ---------------- */
+function switchView(name) {
+  state.view = name;
+  document.querySelectorAll(".view-section").forEach(s => s.classList.remove("active"));
+  document.querySelectorAll(".nav-tab").forEach(t => t.classList.remove("active"));
+  $(name + "View").classList.add("active");
+  document.querySelector(`[data-view="${name}"]`).classList.add("active");
+  if (name === "assisted") initAssistedView();
+  if (name === "review") initReviewView();
+}
 
+// Init when DOM ready
+document.addEventListener("DOMContentLoaded", () => {
+  // Nav tabs
+  document.querySelectorAll(".nav-tab").forEach(tab => {
+    tab.addEventListener("click", () => {
+      const view = tab.dataset.view;
+      if (view === "gallery") switchView("gallery");
+      if (view === "assisted" && state.results.length) switchView("assisted");
+      if (view === "review" && state.results.length) switchView("review");
+    });
+  });
+  
+  // Gallery events
+  $("drop")?.addEventListener("dragover", e => {
+    e.preventDefault();
+    $("drop").classList.add("over");
+  });
+  $("drop")?.addEventListener("dragleave", () => $("drop").classList.remove("over"));
+  $("drop")?.addEventListener("drop", e => {
+    e.preventDefault();
+    $("drop").classList.remove("over");
+    addToQueue(e.dataTransfer.files);
+  });
+  $("fileInput")?.addEventListener("change", e => addToQueue(e.target.files));
+  $("folderInput")?.addEventListener("change", e => addToQueue(e.target.files));
+  $("runBtn")?.addEventListener("click", runDetection);
+  $("resetBtn")?.addEventListener("click", resetJob);
+  $("filter")?.addEventListener("change", e => {
+    state.filter = e.target.value;
+    renderGrid();
+  });
+  $("sort")?.addEventListener("change", e => {
+    state.sort = e.target.value;
+    renderGrid();
+  });
+  
+  // Assisted toolbar
+  document.querySelectorAll(".tool-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".tool-btn").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.tool = btn.dataset.tool;
+    });
+  });
+  $("undoBtn")?.addEventListener("click", undoAction);
+  $("redoBtn")?.addEventListener("click", redoAction);
+  $("clearBtn")?.addEventListener("click", clearShapes);
+  $("acceptPredBtn")?.addEventListener("click", acceptPred);
+  $("rejectPredBtn")?.addEventListener("click", rejectPred);
+  $("submitBtn")?.addEventListener("click", submitLabels);
+  
+  // Keyboard shortcuts
+  document.addEventListener("keydown", (e) => {
+    if (state.view !== "assisted") return;
+    if (e.key === "c" || e.key === "C") document.querySelector('[data-tool="circle"]')?.click();
+    if (e.key === "b" || e.key === "B") document.querySelector('[data-tool="box"]')?.click();
+    if (e.key === "z" || e.key === "Z") {
+      e.preventDefault();
+      if (e.shiftKey) redoAction();
+      else undoAction();
+    }
+    if (e.key === "Enter") submitLabels();
+  });
+});
+
+// GALLERY FUNCTIONS
 async function createJob() {
   const conf = parseFloat($("conf").value);
   const iou = parseFloat($("iou").value);
@@ -30,9 +103,9 @@ async function createJob() {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ conf, iou }),
   });
-  if (!r.ok) throw new Error("failed to create job");
-  const j = await r.json();
-  state.jobId = j.id;
+  if (!r.ok) throw new Error("Failed to create job");
+  state.jobId = (await r.json()).id;
+  updateJobStatus();
 }
 
 async function uploadQueued() {
@@ -44,14 +117,16 @@ async function uploadQueued() {
   while (state.queued.length) {
     const chunk = state.queued.splice(0, BATCH);
     const form = new FormData();
-    for (const f of chunk) form.append("files", f, f.name);
+    chunk.forEach(f => form.append("files", f, f.name));
     const r = await fetch(`/api/jobs/${state.jobId}/upload`, { method: "POST", body: form });
-    if (!r.ok) { $("queue").textContent = `Upload failed at ${state.uploaded}/${total}`; return; }
-    const j = await r.json();
-    state.uploaded = j.uploaded;
+    if (!r.ok) {
+      $("queue").textContent = "Upload failed";
+      return;
+    }
+    state.uploaded = (await r.json()).uploaded;
     $("queue").textContent = `Uploaded ${state.uploaded} / ${total}`;
   }
-  $("runBtn").disabled = state.uploaded === 0;
+  $("runBtn").disabled = false;
   $("resetBtn").hidden = false;
 }
 
@@ -62,42 +137,41 @@ function addToQueue(files) {
   uploadQueued();
 }
 
+async function runDetection() {
+  $("runBtn").disabled = true;
+  $("progressPanel").classList.add("active");
+  const r = await fetch(`/api/jobs/${state.jobId}/run`, { method: "POST" });
+  if (!r.ok) {
+    $("progressText").textContent = "Error";
+    return;
+  }
+  pollStatus();
+}
+
 async function pollStatus() {
   const r = await fetch(`/api/jobs/${state.jobId}`);
   const j = await r.json();
   const pct = j.total ? Math.round(100 * j.processed / j.total) : 0;
   $("bar").style.width = pct + "%";
-  $("progressText").textContent =
-    `${j.status} — ${j.processed}/${j.total} images · ${j.detections} apples detected`;
-  if (j.status === "done") await loadResults();
-  else if (j.status === "error") $("progressText").textContent = "Error: " + j.error;
-  else setTimeout(pollStatus, 800);
-}
-
-async function runDetection() {
-  $("runBtn").disabled = true;
-  $("progressPanel").hidden = false;
-  const r = await fetch(`/api/jobs/${state.jobId}/run`, { method: "POST" });
-  if (!r.ok) { $("progressText").textContent = "Failed to start: " + (await r.text()); return; }
-  pollStatus();
+  $("progressText").textContent = `${j.status} — ${j.processed}/${j.total}`;
+  if (j.status === "done") {
+    await loadResults();
+    $("progressPanel").classList.remove("active");
+  } else if (j.status !== "error") {
+    setTimeout(pollStatus, 800);
+  }
 }
 
 async function loadResults() {
   const r = await fetch(`/api/jobs/${state.jobId}/images?limit=3500`);
   const j = await r.json();
   state.results = j.items;
-  $("results").hidden = false;
-  $("resultsCount").textContent = `(${j.total} images)`;
-  updateReviewedCount();
+  $("results").classList.add("active");
+  $("resultsCount").textContent = `${j.total} images`;
   $("csvLink").href = `/api/jobs/${state.jobId}/download.csv`;
   $("zipLink").href = `/api/jobs/${state.jobId}/download.zip`;
   $("finalLink").href = `/api/jobs/${state.jobId}/final.zip`;
   renderGrid();
-}
-
-function updateReviewedCount() {
-  const n = state.results.filter(x => x.reviewed).length;
-  $("reviewedCount").textContent = `— ${n} reviewed`;
 }
 
 function renderGrid() {
@@ -112,475 +186,264 @@ function renderGrid() {
 
   const grid = $("grid");
   grid.innerHTML = "";
-  for (const it of items) {
+  items.forEach(it => {
     const card = document.createElement("div");
     card.className = "card" + (it.reviewed ? " reviewed" : "");
-    const src = it.annotated
-      ? `/api/jobs/${state.jobId}/annotated/${it.stem}.jpg?t=${Date.now()}`
-      : `/api/jobs/${state.jobId}/original/${it.name}`;
-    card.innerHTML = `
-      ${it.reviewed ? '<div class="review-flag">✓</div>' : ''}
-      <img class="thumb" loading="lazy" src="${src}" alt="${it.name}">
-      <div class="caption">
-        <span class="name" title="${it.name}">${it.name}</span>
-        <span class="badge ${it.n_boxes === 0 ? 'zero' : ''}">${it.n_boxes}</span>
-      </div>`;
-    card.addEventListener("click", () => openReview(it.stem));
+    const src = it.annotated ? `/api/jobs/${state.jobId}/annotated/${it.stem}.jpg?t=${Date.now()}` : `/api/jobs/${state.jobId}/original/${it.name}`;
+    card.innerHTML = `${it.reviewed ? '<div class="review-flag">✓</div>' : ''}<img loading="lazy" src="${src}" alt="${it.name}"><div class="card-caption"><span>${it.name}</span><span class="badge">${it.n_boxes}</span></div>`;
     grid.appendChild(card);
-  }
+  });
 }
 
-function reset() {
-  state.jobId = null; state.queued = []; state.uploaded = 0; state.results = [];
+function resetJob() {
+  state.jobId = null;
+  state.queued = [];
+  state.uploaded = 0;
+  state.results = [];
   $("runBtn").disabled = true;
-  $("progressPanel").hidden = true;
-  $("results").hidden = true;
+  $("progressPanel").classList.remove("active");
+  $("results").classList.remove("active");
   $("queue").textContent = "";
   $("resetBtn").hidden = true;
-  $("bar").style.width = "0%";
+  updateJobStatus();
 }
 
-/* ---------------- Review editor ---------------- */
-
-function switchView(v) {
-  state.view = v;
-  document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b.dataset.view === v));
-  $("galleryView").hidden = v !== "gallery";
-  $("reviewView").hidden = v !== "review";
+function updateJobStatus() {
+  if (state.jobId) {
+    $("jobStatus").textContent = `Job: ${state.jobId.substring(0, 8)}`;
+    $("jobStatus").classList.add("active");
+  }
 }
 
-async function openReview(stem) {
-  const idx = state.results.findIndex(x => x.stem === stem);
-  if (idx < 0) return;
-  state.reviewIdx = idx;
-  switchView("review");
-  await loadReviewImage();
+// ASSISTED LABELING FUNCTIONS
+let canvas = null, ctx = null, currentImageBitmap = null;
+
+async function initAssistedView() {
+  if (state.currentImage) return;
+  try {
+    const res = await fetch(`/api/jobs/${state.jobId}/assisted/start`, { method: "POST" });
+    if (!res.ok) throw new Error(await res.text());
+    loadAssistedImage(await res.json());
+  } catch (e) {
+    alert("Failed: " + e.message);
+    switchView("gallery");
+  }
 }
 
-async function loadReviewImage() {
-  const item = state.results[state.reviewIdx];
-  if (!item) return;
-  $("reviewName").textContent = item.name;
-  $("reviewPos").textContent = `${state.reviewIdx + 1} / ${state.results.length}`;
-  $("reviewStatus").textContent = item.reviewed ? "reviewed" : "unreviewed";
-  $("reviewStatus").className = "badge " + (item.reviewed ? "ok" : "");
-  setSaveStatus("");
-
-  // load original image + boxes
-  const img = $("reviewImg");
-  const loader = new Promise((res, rej) => { img.onload = res; img.onerror = rej; });
-  img.src = `/api/jobs/${state.jobId}/original/${item.name}`;
-  const [, bx] = await Promise.all([loader, fetch(`/api/jobs/${state.jobId}/boxes/${item.stem}`).then(r => r.json())]);
-  state.boxes = bx.boxes.map(b => ({ shape: "box", ...b }));
-  state.selected = -1;
-  state.dirty = false;
-  resizeCanvas();
-  drawBoxes();
-}
-
-function resizeCanvas() {
-  const img = $("reviewImg");
-  const canvas = $("reviewCanvas");
-  const wrap = $("canvasWrap");
-  const ir = img.getBoundingClientRect();
-  const wr = wrap.getBoundingClientRect();
-  canvas.width = ir.width;
-  canvas.height = ir.height;
-  canvas.style.width = ir.width + "px";
-  canvas.style.height = ir.height + "px";
-  canvas.style.left = (ir.left - wr.left) + "px";
-  canvas.style.top = (ir.top - wr.top) + "px";
-  state.imgSize = { w: ir.width, h: ir.height };
-}
-window.addEventListener("resize", () => { if (state.view === "review") { resizeCanvas(); drawBoxes(); } });
-
-function boxToPx(b) {
-  const { w, h } = state.imgSize;
-  return {
-    x: (b.cx - b.w / 2) * w,
-    y: (b.cy - b.h / 2) * h,
-    width: b.w * w,
-    height: b.h * h,
+async function loadAssistedImage(data) {
+  state.currentImage = data.image;
+  state.predictions = data.predictions || [];
+  state.shapes = [];
+  state.undoStack = [];
+  state.redoStack = [];
+  
+  $("imageCounter").textContent = `${data.image.index}/${data.image.total}`;
+  $("imageName").textContent = data.image.name;
+  $("progressFill").style.width = (data.progress.percent || 0) + "%";
+  $("progressText").textContent = `${data.progress.labeled}/${data.progress.labeled + data.progress.remaining}`;
+  
+  const img = new Image();
+  img.onload = () => {
+    if (!canvas) {
+      canvas = $("canvas");
+      ctx = canvas.getContext("2d");
+      setupCanvasEvents();
+    }
+    canvas.width = img.width;
+    canvas.height = img.height;
+    ctx.drawImage(img, 0, 0);
+    currentImageBitmap = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    redrawCanvas();
+    renderPredictionsList();
+    updateStats();
   };
+  img.src = `/api/jobs/${state.jobId}/original/${data.image.name}`;
 }
 
-function confidenceColor(conf) {
-  // null/undefined (user-drawn): neutral accent. otherwise bucket by threshold.
-  if (conf == null) return { stroke: "#e34b3a", fill: "rgba(227,75,58,0.08)", level: "user" };
-  if (conf >= 0.70)  return { stroke: "#2d9c5a", fill: "rgba(45,156,90,0.10)",  level: "high" };
-  if (conf >= 0.40)  return { stroke: "#e0a93a", fill: "rgba(224,169,58,0.12)", level: "medium" };
-  return                     { stroke: "#e34b3a", fill: "rgba(227,75,58,0.14)", level: "low" };
+function setupCanvasEvents() {
+  canvas.addEventListener("mousedown", startDraw);
+  canvas.addEventListener("mousemove", moveDraw);
+  canvas.addEventListener("mouseup", endDraw);
+  canvas.addEventListener("click", eraserClick);
 }
 
-function drawBoxes() {
-  const c = $("reviewCanvas");
-  const ctx = c.getContext("2d");
-  ctx.clearRect(0, 0, c.width, c.height);
-  // sort low→high so low-conf renders first, high on top (== more visible)
-  const order = state.boxes
-    .map((b, i) => ({ b, i, conf: b.conf == null ? 2 : b.conf }))
-    .sort((a, z) => a.conf - z.conf);
-  let low = 0, med = 0, high = 0;
-  order.forEach(({ b, i }) => {
-    const { x, y, width, height } = boxToPx(b);
-    const isSel = i === state.selected;
-    const col = confidenceColor(b.conf);
-    if      (col.level === "high")   high++;
-    else if (col.level === "medium") med++;
-    else if (col.level === "low")    low++;
-    ctx.lineWidth = isSel ? 3 : 2;
-    ctx.strokeStyle = isSel ? "#38bdf8" : col.stroke;
-    ctx.fillStyle = isSel ? "rgba(56,189,248,0.18)" : col.fill;
-    if (b.shape === "circle") {
-      const cx = x + width / 2, cy = y + height / 2;
-      const r = Math.min(width, height) / 2;
-      ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill();
-      ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.stroke();
-      if (isSel) {
-        ctx.fillStyle = "#2d9c5a";
-        // 4 cardinal handles for radius resize
-        [[cx + r, cy], [cx - r, cy], [cx, cy + r], [cx, cy - r]].forEach(([hx, hy]) => {
-          ctx.fillRect(hx - 4, hy - 4, 8, 8);
-        });
-      }
-    } else {
-      ctx.fillRect(x, y, width, height);
-      ctx.strokeRect(x, y, width, height);
-      if (isSel) {
-        ctx.fillStyle = "#2d9c5a";
-        [[x, y], [x + width, y], [x, y + height], [x + width, y + height]].forEach(([hx, hy]) => {
-          ctx.fillRect(hx - 4, hy - 4, 8, 8);
-        });
-      }
-    }
-  });
-  const nc = state.boxes.filter(b => b.shape === "circle").length;
-  const nb = state.boxes.length - nc;
-  const total = state.boxes.length;
-  $("boxCount").textContent =
-    `${nb} box · ${nc} circle · ${total} total  ` +
-    `(H:${high} M:${med} L:${low})`;
+function startDraw(e) {
+  const rect = canvas.getBoundingClientRect();
+  const x = (e.clientX - rect.left) / canvas.width;
+  const y = (e.clientY - rect.top) / canvas.height;
+  if (state.tool !== "eraser") {
+    state.isDrawing = true;
+    state.drawStart = { x, y };
+  }
 }
 
-/* ---- mouse interaction ---- */
-const drag = { mode: null, start: null, orig: null, boxIdx: -1, corner: null };
-
-function pxToNorm(x, y) {
-  const { w, h } = state.imgSize;
-  return { x: Math.max(0, Math.min(1, x / w)), y: Math.max(0, Math.min(1, y / h)) };
+function moveDraw(e) {
+  if (!state.isDrawing) return;
+  const rect = canvas.getBoundingClientRect();
+  const x = (e.clientX - rect.left) / canvas.width;
+  const y = (e.clientY - rect.top) / canvas.height;
+  redrawCanvas();
+  const dx = x - state.drawStart.x;
+  const dy = y - state.drawStart.y;
+  const w = Math.abs(dx), h = Math.abs(dy);
+  const cx = state.drawStart.x + dx / 2, cy = state.drawStart.y + dy / 2;
+  ctx.globalAlpha = 0.3;
+  ctx.strokeStyle = "#667eea";
+  ctx.lineWidth = 2;
+  if (state.tool === "circle") {
+    ctx.beginPath();
+    ctx.arc(cx * canvas.width, cy * canvas.height, Math.min(w, h) / 2 * canvas.width, 0, Math.PI * 2);
+    ctx.stroke();
+  } else {
+    ctx.strokeRect((cx - w / 2) * canvas.width, (cy - h / 2) * canvas.height, w * canvas.width, h * canvas.height);
+  }
+  ctx.globalAlpha = 1;
 }
 
-function hitTest(px, py) {
-  // handles on the currently-selected shape first
-  if (state.selected >= 0) {
-    const b = state.boxes[state.selected];
-    const { x, y, width, height } = boxToPx(b);
-    if (b.shape === "circle") {
-      const cx = x + width / 2, cy = y + height / 2, r = Math.min(width, height) / 2;
-      const handles = [
-        { c: "e", hx: cx + r, hy: cy },
-        { c: "w", hx: cx - r, hy: cy },
-        { c: "s", hx: cx, hy: cy + r },
-        { c: "n", hx: cx, hy: cy - r },
-      ];
-      for (const h of handles) {
-        if (Math.abs(px - h.hx) <= 6 && Math.abs(py - h.hy) <= 6) {
-          return { type: "corner", idx: state.selected, corner: h.c };
-        }
-      }
-    } else {
-      const corners = [
-        { c: "nw", hx: x, hy: y },
-        { c: "ne", hx: x + width, hy: y },
-        { c: "sw", hx: x, hy: y + height },
-        { c: "se", hx: x + width, hy: y + height },
-      ];
-      for (const h of corners) {
-        if (Math.abs(px - h.hx) <= 6 && Math.abs(py - h.hy) <= 6) {
-          return { type: "corner", idx: state.selected, corner: h.c };
-        }
-      }
+function endDraw(e) {
+  if (!state.isDrawing) return;
+  const rect = canvas.getBoundingClientRect();
+  const x = (e.clientX - rect.left) / canvas.width;
+  const y = (e.clientY - rect.top) / canvas.height;
+  const dx = x - state.drawStart.x, dy = y - state.drawStart.y;
+  const w = Math.abs(dx), h = Math.abs(dy);
+  if (w > 0.02 && h > 0.02) {
+    state.undoStack.push(JSON.parse(JSON.stringify(state.shapes)));
+    state.shapes.push({ shape: state.tool, cls: 0, cx: state.drawStart.x + dx / 2, cy: state.drawStart.y + dy / 2, w, h });
+    updateStats();
+  }
+  state.isDrawing = false;
+  redrawCanvas();
+}
+
+function eraserClick(e) {
+  if (state.tool !== "eraser") return;
+  const rect = canvas.getBoundingClientRect();
+  const x = (e.clientX - rect.left) / canvas.width;
+  const y = (e.clientY - rect.top) / canvas.height;
+  for (let i = state.shapes.length - 1; i >= 0; i--) {
+    const s = state.shapes[i];
+    if (Math.abs(x - s.cx) < s.w / 2 && Math.abs(y - s.cy) < s.h / 2) {
+      state.undoStack.push(JSON.parse(JSON.stringify(state.shapes)));
+      state.shapes.splice(i, 1);
+      updateStats();
+      redrawCanvas();
+      return;
     }
   }
-  // body test (topmost first)
-  for (let i = state.boxes.length - 1; i >= 0; i--) {
-    const b = state.boxes[i];
-    const { x, y, width, height } = boxToPx(b);
-    if (b.shape === "circle") {
-      const cx = x + width / 2, cy = y + height / 2, r = Math.min(width, height) / 2;
-      if ((px - cx) ** 2 + (py - cy) ** 2 <= r * r) return { type: "body", idx: i };
+}
+
+function redrawCanvas() {
+  if (!ctx) return;
+  if (currentImageBitmap) ctx.putImageData(currentImageBitmap, 0, 0);
+  state.shapes.forEach(s => {
+    const isPred = state.predictions.includes(s);
+    ctx.strokeStyle = isPred ? "#FF9800" : "#667eea";
+    ctx.lineWidth = 2;
+    ctx.globalAlpha = isPred ? 0.7 : 1;
+    const px = s.cx * canvas.width, py = s.cy * canvas.height;
+    const pw = s.w * canvas.width, ph = s.h * canvas.height;
+    if (s.shape === "circle") {
+      ctx.beginPath();
+      ctx.arc(px, py, Math.min(pw, ph) / 2, 0, Math.PI * 2);
+      ctx.stroke();
     } else {
-      if (px >= x && px <= x + width && py >= y && py <= y + height) return { type: "body", idx: i };
+      ctx.strokeRect(px - pw / 2, py - ph / 2, pw, ph);
     }
-  }
-  return { type: "empty" };
-}
-
-function setupCanvas() {
-  const c = $("reviewCanvas");
-
-  c.addEventListener("mousedown", (e) => {
-    const rect = c.getBoundingClientRect();
-    const px = e.clientX - rect.left;
-    const py = e.clientY - rect.top;
-    const hit = hitTest(px, py);
-    if (hit.type === "corner") {
-      drag.mode = "resize";
-      drag.corner = hit.corner;
-      drag.boxIdx = hit.idx;
-      drag.orig = { ...state.boxes[hit.idx] };
-      state.selected = hit.idx;
-    } else if (hit.type === "body") {
-      state.selected = hit.idx;
-      drag.mode = "move";
-      drag.boxIdx = hit.idx;
-      drag.orig = { ...state.boxes[hit.idx] };
-      drag.start = pxToNorm(px, py);
-    } else {
-      // draw new shape in the current mode
-      state.selected = -1;
-      drag.mode = "draw";
-      drag.start = pxToNorm(px, py);
-      state.boxes.push({
-        shape: state.drawMode, cls: 0,
-        cx: drag.start.x, cy: drag.start.y, w: 0, h: 0, conf: null,
-      });
-      drag.boxIdx = state.boxes.length - 1;
-    }
-    drawBoxes();
   });
-
-  window.addEventListener("mousemove", (e) => {
-    if (!drag.mode) return;
-    const rect = c.getBoundingClientRect();
-    const px = e.clientX - rect.left;
-    const py = e.clientY - rect.top;
-    const n = pxToNorm(px, py);
-
-    const b = state.boxes[drag.boxIdx];
-    const aspect = state.imgSize.w / state.imgSize.h;  // so circles look round in px
-
-    if (drag.mode === "draw") {
-      if (b.shape === "circle") {
-        // drag.start is the center; distance → radius (in px-equivalent norm)
-        const dx = (n.x - drag.start.x) * state.imgSize.w;
-        const dy = (n.y - drag.start.y) * state.imgSize.h;
-        const rpx = Math.sqrt(dx * dx + dy * dy);
-        b.cx = drag.start.x; b.cy = drag.start.y;
-        b.w = (2 * rpx) / state.imgSize.w;
-        b.h = (2 * rpx) / state.imgSize.h;
-      } else {
-        const x1 = Math.min(drag.start.x, n.x), y1 = Math.min(drag.start.y, n.y);
-        const x2 = Math.max(drag.start.x, n.x), y2 = Math.max(drag.start.y, n.y);
-        b.cx = (x1 + x2) / 2; b.cy = (y1 + y2) / 2;
-        b.w = x2 - x1; b.h = y2 - y1;
-      }
-    } else if (drag.mode === "move") {
-      b.cx = Math.max(b.w / 2, Math.min(1 - b.w / 2, drag.orig.cx + (n.x - drag.start.x)));
-      b.cy = Math.max(b.h / 2, Math.min(1 - b.h / 2, drag.orig.cy + (n.y - drag.start.y)));
-    } else if (drag.mode === "resize") {
-      const o = drag.orig;
-      if (b.shape === "circle") {
-        // radius = distance from center (in px), keeps center fixed
-        const dx = (n.x - o.cx) * state.imgSize.w;
-        const dy = (n.y - o.cy) * state.imgSize.h;
-        const rpx = Math.max(4, Math.sqrt(dx * dx + dy * dy));
-        b.w = (2 * rpx) / state.imgSize.w;
-        b.h = (2 * rpx) / state.imgSize.h;
-      } else {
-        let x1 = o.cx - o.w / 2, y1 = o.cy - o.h / 2;
-        let x2 = o.cx + o.w / 2, y2 = o.cy + o.h / 2;
-        if (drag.corner.includes("n")) y1 = n.y;
-        if (drag.corner.includes("s")) y2 = n.y;
-        if (drag.corner.includes("w")) x1 = n.x;
-        if (drag.corner.includes("e")) x2 = n.x;
-        [x1, x2] = [Math.min(x1, x2), Math.max(x1, x2)];
-        [y1, y2] = [Math.min(y1, y2), Math.max(y1, y2)];
-        b.cx = (x1 + x2) / 2; b.cy = (y1 + y2) / 2;
-        b.w = Math.max(0.005, x2 - x1); b.h = Math.max(0.005, y2 - y1);
-      }
-    }
-    drawBoxes();
-  });
-
-  window.addEventListener("mouseup", () => {
-    if (drag.mode === "draw") {
-      const b = state.boxes[drag.boxIdx];
-      if (b.w < 0.01 || b.h < 0.01) {
-        state.boxes.splice(drag.boxIdx, 1);
-      } else {
-        state.selected = drag.boxIdx;
-        markDirty();
-      }
-    } else if (drag.mode === "move" || drag.mode === "resize") {
-      markDirty();
-    }
-    drag.mode = null; drag.start = null; drag.orig = null; drag.boxIdx = -1; drag.corner = null;
-    drawBoxes();
-  });
+  ctx.globalAlpha = 1;
 }
 
-function markDirty() {
-  state.dirty = true;
-  setSaveStatus("unsaved", "dirty");
-}
-
-function setSaveStatus(text, cls = "") {
-  const el = $("saveStatus");
-  el.textContent = text;
-  el.className = cls;
-}
-
-/* ---- save / approve / navigate ---- */
-
-async function saveBoxes() {
-  const stem = state.results[state.reviewIdx].stem;
-  const r = await fetch(`/api/jobs/${state.jobId}/boxes/${stem}`, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ boxes: state.boxes }),
-  });
-  if (!r.ok) { setSaveStatus("save failed", "dirty"); return false; }
-  state.dirty = false;
-  state.results[state.reviewIdx].n_boxes = state.boxes.length;
-  setSaveStatus("saved", "ok");
-  return true;
-}
-
-async function approve() {
-  if (state.dirty) await saveBoxes();
-  const stem = state.results[state.reviewIdx].stem;
-  const r = await fetch(`/api/jobs/${state.jobId}/review/${stem}`, { method: "POST" });
-  if (!r.ok) return;
-  state.results[state.reviewIdx].reviewed = true;
-  $("reviewStatus").textContent = "reviewed";
-  $("reviewStatus").className = "badge ok";
-  updateReviewedCount();
-  await navigate(1);
-}
-
-async function propagateLabels() {
-  if (state.dirty) {
-    if (!(await saveBoxes())) return;
-  }
-  const stem = state.results[state.reviewIdx].stem;
-  if (!state.boxes.length) {
-    setSaveStatus("nothing to propagate", "dirty");
+function renderPredictionsList() {
+  const list = $("predictionsList");
+  if (!state.predictions.length) {
+    list.innerHTML = "<div style='text-align:center;padding:20px;color:#999;'>No predictions</div>";
     return;
   }
-  setSaveStatus("finding similar images…");
-  const r = await fetch(`/api/jobs/${state.jobId}/propagate/${stem}?k=5&threshold=0.92`, { method: "POST" });
-  if (!r.ok) { setSaveStatus("propagate failed", "dirty"); return; }
-  const j = await r.json();
-  const applied = j.results.filter(x => x.applied);
-  setSaveStatus(`propagated to ${j.n_applied} similar image${j.n_applied === 1 ? "" : "s"}`, "ok");
-  const touched = new Set(applied.map(a => a.stem));
-  for (const it of state.results) {
-    if (touched.has(it.stem)) { it.n_boxes = state.boxes.length; it.annotated = true; }
-  }
-  updateReviewedCount();
-}
-
-async function navigate(delta) {
-  if (state.dirty) {
-    if (!confirm("Discard unsaved edits on this image?")) return;
-  }
-  const n = state.reviewIdx + delta;
-  if (n < 0 || n >= state.results.length) return;
-  state.reviewIdx = n;
-  await loadReviewImage();
-}
-
-/* ---------------- Wiring ---------------- */
-
-function wire() {
-  const drop = $("drop");
-  ["dragenter", "dragover"].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add("over"); }));
-  ["dragleave", "drop"].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove("over"); }));
-  drop.addEventListener("drop", e => {
-    const files = [];
-    if (e.dataTransfer.items) {
-      const entries = [...e.dataTransfer.items].map(i => i.webkitGetAsEntry && i.webkitGetAsEntry());
-      const walk = (entry) => new Promise(res => {
-        if (!entry) return res();
-        if (entry.isFile) entry.file(f => { files.push(f); res(); });
-        else if (entry.isDirectory) {
-          const reader = entry.createReader();
-          const readAll = () => reader.readEntries(async chunk => {
-            if (!chunk.length) return res();
-            await Promise.all(chunk.map(walk));
-            readAll();
-          });
-          readAll();
-        } else res();
-      });
-      Promise.all(entries.map(walk)).then(() => addToQueue(files));
-    } else {
-      addToQueue(e.dataTransfer.files);
-    }
-  });
-  $("fileInput").addEventListener("change", e => addToQueue(e.target.files));
-  $("folderInput").addEventListener("change", e => addToQueue(e.target.files));
-  $("runBtn").addEventListener("click", runDetection);
-  $("resetBtn").addEventListener("click", reset);
-  $("filter").addEventListener("change", e => { state.filter = e.target.value; renderGrid(); });
-  $("sort").addEventListener("change", e => { state.sort = e.target.value; renderGrid(); });
-  $("reviewModeBtn").addEventListener("click", async () => {
-    if (!state.results.length) return;
-    // active-learning: start with the highest-priority unreviewed image
-    try {
-      const r = await fetch(`/api/jobs/${state.jobId}/next-image`);
-      if (r.ok) { const j = await r.json(); if (j.stem) { openReview(j.stem); return; } }
-    } catch {}
-    openReview(state.results[0].stem);
-  });
-
-  document.querySelectorAll(".tab").forEach(t => t.addEventListener("click", () => {
-    if (t.dataset.view === "review" && state.results.length) openReview(state.results[state.reviewIdx || 0].stem);
-    else if (t.dataset.view === "gallery") { switchView("gallery"); renderGrid(); }
-  }));
-
-  $("prevBtn").addEventListener("click", () => navigate(-1));
-  $("nextBtn").addEventListener("click", () => navigate(1));
-  $("saveBtn").addEventListener("click", saveBoxes);
-  $("approveBtn").addEventListener("click", approve);
-  $("exitReviewBtn").addEventListener("click", () => { switchView("gallery"); renderGrid(); });
-  $("propagateBtn").addEventListener("click", propagateLabels);
-
-  document.querySelectorAll(".mode-toggle .mode").forEach(btn => {
-    btn.addEventListener("click", () => {
-      state.drawMode = btn.dataset.mode;
-      document.querySelectorAll(".mode-toggle .mode").forEach(b => b.classList.toggle("active", b === btn));
+  list.innerHTML = state.predictions.map((p, i) => `<div class="pred-item" data-idx="${i}">${p.shape} (${Math.round(p.conf * 100)}%)</div>`).join("");
+  list.querySelectorAll(".pred-item").forEach(el => {
+    el.addEventListener("click", () => {
+      const idx = parseInt(el.dataset.idx);
+      const pred = state.predictions[idx];
+      const sIdx = state.shapes.findIndex(s => s === pred);
+      if (sIdx >= 0) state.shapes.splice(sIdx, 1);
+      else state.shapes.push(pred);
+      updateStats();
+      redrawCanvas();
+      renderPredictionsList();
     });
   });
-  $("convertBtn").addEventListener("click", () => {
-    if (state.selected < 0) return;
-    const b = state.boxes[state.selected];
-    b.shape = b.shape === "circle" ? "box" : "circle";
-    if (b.shape === "circle") {
-      // square the bbox so circle == 2r x 2r
-      const r = Math.min(b.w, b.h) / 2;
-      b.w = 2 * r; b.h = 2 * r;
-    }
-    markDirty(); drawBoxes();
-  });
-
-  document.addEventListener("keydown", (e) => {
-    if (state.view !== "review") return;
-    if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
-    if (e.key === "Delete" || e.key === "Backspace") {
-      if (state.selected >= 0) { state.boxes.splice(state.selected, 1); state.selected = -1; markDirty(); drawBoxes(); e.preventDefault(); }
-    } else if (e.key === "ArrowRight" || e.key === "n" || e.key === "N") navigate(1);
-    else if (e.key === "ArrowLeft" || e.key === "p" || e.key === "P") navigate(-1);
-    else if (e.key === "s" || e.key === "S") saveBoxes();
-    else if (e.key === "a" || e.key === "A") approve();
-    else if (e.key === "b" || e.key === "B") { state.drawMode = "box"; document.querySelectorAll(".mode-toggle .mode").forEach(b => b.classList.toggle("active", b.dataset.mode === "box")); }
-    else if (e.key === "c" || e.key === "C") { state.drawMode = "circle"; document.querySelectorAll(".mode-toggle .mode").forEach(b => b.classList.toggle("active", b.dataset.mode === "circle")); }
-    else if (e.key === "t" || e.key === "T") { $("convertBtn").click(); }
-    else if (e.key === "Escape") { state.selected = -1; drawBoxes(); }
-  });
-
-  setupCanvas();
 }
 
-wire();
+function updateStats() {
+  const circles = state.shapes.filter(s => s.shape === "circle").length;
+  const boxes = state.shapes.filter(s => s.shape === "box").length;
+  $("circleCount").textContent = circles;
+  $("boxCount").textContent = boxes;
+  $("submitBtn").disabled = state.shapes.length === 0;
+}
+
+function undoAction() {
+  if (state.undoStack.length) {
+    state.redoStack.push(JSON.parse(JSON.stringify(state.shapes)));
+    state.shapes = state.undoStack.pop();
+    updateStats();
+    redrawCanvas();
+  }
+}
+
+function redoAction() {
+  if (state.redoStack.length) {
+    state.undoStack.push(JSON.parse(JSON.stringify(state.shapes)));
+    state.shapes = state.redoStack.pop();
+    updateStats();
+    redrawCanvas();
+  }
+}
+
+function clearShapes() {
+  state.undoStack.push(JSON.parse(JSON.stringify(state.shapes)));
+  state.shapes = [];
+  updateStats();
+  redrawCanvas();
+}
+
+function acceptPred() {
+  state.shapes = JSON.parse(JSON.stringify(state.predictions));
+  updateStats();
+  redrawCanvas();
+}
+
+function rejectPred() {
+  state.shapes = state.shapes.filter(s => !state.predictions.includes(s));
+  updateStats();
+  redrawCanvas();
+}
+
+async function submitLabels() {
+  $("submitBtn").disabled = true;
+  try {
+    const res = await fetch(`/api/jobs/${state.jobId}/assisted/submit`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ stem: state.currentImage.stem, boxes: state.shapes }),
+    });
+    if (!res.ok) throw new Error(await res.text());
+    const data = await res.json();
+    if (data.completed) {
+      alert("All images labeled!");
+      await loadResults();
+      switchView("gallery");
+    } else {
+      loadAssistedImage(data);
+    }
+  } catch (e) {
+    alert("Error: " + e.message);
+    $("submitBtn").disabled = false;
+  }
+}
+
+// REVIEW VIEW
+function initReviewView() {
+  $("reviewView").innerHTML = "<div style='padding:40px;text-align:center;color:#999;'><p>Review mode (coming soon)</p></div>";
+}
