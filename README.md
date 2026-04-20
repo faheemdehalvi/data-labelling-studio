@@ -82,6 +82,38 @@ Outputs:
 - `runs/predict/labels/<stem>.txt` — YOLO-format boxes per image
 - `runs/predict/annotated/<stem>.jpg` — drawn boxes (only with `--save-images`)
 
+## 5. Web app (upload → label → review)
+
+A FastAPI app lets you drag-drop images or an entire folder (up to 3500 images),
+watch live progress, browse annotated thumbnails, and download CSV / YOLO
+labels.
+
+```bash
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8765
+# or on Windows: run_app.bat
+```
+
+Open http://127.0.0.1:8765 → pick files / folder → *Run detection* →
+click any thumbnail to open a modal with the annotated image and toggle
+the overlay.
+
+Endpoints:
+
+| method | path | purpose |
+|---|---|---|
+| POST | `/api/jobs` | create job (conf, iou) |
+| POST | `/api/jobs/{id}/upload` | multipart file upload |
+| POST | `/api/jobs/{id}/run` | kick off inference (background) |
+| GET  | `/api/jobs/{id}` | poll status + progress |
+| GET  | `/api/jobs/{id}/images` | list results with box counts |
+| GET  | `/api/jobs/{id}/annotated/{name}.jpg` | serve annotated |
+| GET  | `/api/jobs/{id}/original/{name}` | serve original |
+| GET  | `/api/jobs/{id}/download.csv` | all predictions as CSV |
+| GET  | `/api/jobs/{id}/download.zip` | zip of YOLO-format labels |
+| DELETE | `/api/jobs/{id}` | remove a job and its files |
+
+All job data is stored under `runs/webapp/<job_id>/`.
+
 ## Notes
 
 - MinneApple is single-class (`apple`). To add varieties (ripe/unripe,

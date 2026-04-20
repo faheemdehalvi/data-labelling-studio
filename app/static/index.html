@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Apple Bounding-Box Labeler</title>
+<link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+<header>
+  <h1>🍎 Apple Bounding-Box Labeler</h1>
+  <div class="sub">YOLO11n fine-tuned on MinneApple · upload up to 3500 images</div>
+</header>
+
+<section id="uploader">
+  <div class="drop" id="drop">
+    <p>Drop images here, or:</p>
+    <div class="buttons">
+      <label class="btn"><input id="fileInput" type="file" multiple accept="image/*" hidden>Pick files</label>
+      <label class="btn"><input id="folderInput" type="file" multiple webkitdirectory directory hidden>Pick folder</label>
+    </div>
+    <p class="hint">Supported: .jpg .jpeg .png .bmp .webp .tif</p>
+  </div>
+
+  <div class="controls">
+    <label>Confidence <input id="conf" type="number" min="0.05" max="0.95" step="0.05" value="0.25"></label>
+    <label>IoU <input id="iou" type="number" min="0.1" max="0.9" step="0.05" value="0.5"></label>
+    <button id="runBtn" class="btn primary" disabled>Run detection</button>
+    <button id="resetBtn" class="btn ghost" hidden>New job</button>
+  </div>
+
+  <div id="queue" class="queue"></div>
+</section>
+
+<section id="progressPanel" hidden>
+  <h2>Progress</h2>
+  <div class="bar"><div id="bar"></div></div>
+  <div id="progressText" class="muted"></div>
+</section>
+
+<section id="results" hidden>
+  <div class="results-head">
+    <h2>Results <span id="resultsCount" class="muted"></span></h2>
+    <div>
+      <a id="csvLink" class="btn" href="#" download>Download CSV</a>
+      <a id="zipLink" class="btn" href="#" download>Download labels (.zip)</a>
+    </div>
+  </div>
+  <div class="filters">
+    <label>Show <select id="filter">
+      <option value="all">all</option>
+      <option value="with">with detections</option>
+      <option value="without">no detections</option>
+    </select></label>
+    <label>Sort <select id="sort">
+      <option value="name">name</option>
+      <option value="boxes_desc">most boxes</option>
+      <option value="boxes_asc">fewest boxes</option>
+    </select></label>
+  </div>
+  <div id="grid" class="grid"></div>
+</section>
+
+<div id="modal" class="modal" hidden>
+  <div class="modal-inner">
+    <button class="close" id="closeModal">×</button>
+    <img id="modalImg" alt="" />
+    <div class="meta">
+      <div id="modalName"></div>
+      <div id="modalBoxes" class="muted"></div>
+      <div class="toggle"><label><input id="toggleOverlay" type="checkbox" checked> show boxes</label></div>
+    </div>
+  </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>
