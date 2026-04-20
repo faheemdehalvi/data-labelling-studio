@@ -18,6 +18,7 @@ Turns the single-model apple labeler into a multi-specimen platform.
 - `POST /api/jobs/{id}/review/{stem}` now returns `{reviewed_count, incremental_triggered}` and may queue a background fine-tune.
 - `PUT /api/jobs/{id}/boxes/{stem}` logs a `review` event to `events.jsonl`.
 
+- **CLIP similarity + label propagation** (`app/similarity.py`) — lazy-loads OpenCLIP ViT-B-32, embeds all job images on first call, caches to `embeddings.npz`. `GET /api/jobs/{id}/similar/{stem}?k=8` returns k-NN by cosine. `POST /api/jobs/{id}/propagate/{stem}?k=5&threshold=0.92` copies a reviewed image's shapes onto near-duplicate unreviewed targets (useful for bursts / image sequences). "Propagate" button added to review toolbar. FAISS skipped — numpy dot-product is trivial at ≤3.5k images.
+
 ### Deferred
-- CLIP similarity + FAISS label propagation — requires new heavy dep (`open-clip-torch`); skipped for now.
 - WebSocket live-training stream — not needed; polling via `GET /api/jobs/{id}/incremental` is enough at current scale.

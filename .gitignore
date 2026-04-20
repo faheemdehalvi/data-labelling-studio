@@ -10,6 +10,8 @@ data/yolo/
 data/raw/
 runs/
 registry.sqlite3
+embeddings.npz
+embeddings.json
 # track the shipped fine-tuned weights but ignore other .pt files
 *.pt
 !models/apple_yolo11n.pt

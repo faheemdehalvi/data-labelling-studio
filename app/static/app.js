@@ -459,6 +459,28 @@ async function approve() {
   await navigate(1);
 }
 
+async function propagateLabels() {
+  if (state.dirty) {
+    if (!(await saveBoxes())) return;
+  }
+  const stem = state.results[state.reviewIdx].stem;
+  if (!state.boxes.length) {
+    setSaveStatus("nothing to propagate", "dirty");
+    return;
+  }
+  setSaveStatus("finding similar images…");
+  const r = await fetch(`/api/jobs/${state.jobId}/propagate/${stem}?k=5&threshold=0.92`, { method: "POST" });
+  if (!r.ok) { setSaveStatus("propagate failed", "dirty"); return; }
+  const j = await r.json();
+  const applied = j.results.filter(x => x.applied);
+  setSaveStatus(`propagated to ${j.n_applied} similar image${j.n_applied === 1 ? "" : "s"}`, "ok");
+  const touched = new Set(applied.map(a => a.stem));
+  for (const it of state.results) {
+    if (touched.has(it.stem)) { it.n_boxes = state.boxes.length; it.annotated = true; }
+  }
+  updateReviewedCount();
+}
+
 async function navigate(delta) {
   if (state.dirty) {
     if (!confirm("Discard unsaved edits on this image?")) return;
@@ -523,6 +545,7 @@ function wire() {
   $("saveBtn").addEventListener("click", saveBoxes);
   $("approveBtn").addEventListener("click", approve);
   $("exitReviewBtn").addEventListener("click", () => { switchView("gallery"); renderGrid(); });
+  $("propagateBtn").addEventListener("click", propagateLabels);
 
   document.querySelectorAll(".mode-toggle .mode").forEach(btn => {
     btn.addEventListener("click", () => {

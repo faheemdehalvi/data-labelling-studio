@@ -533,6 +533,39 @@ def incremental_status(job_id: str) -> dict:
     return meta.get("last_incremental_result") or {"status": "idle"}
 
 
+@app.get("/api/jobs/{job_id}/similar/{stem}")
+def job_similar(job_id: str, stem: str, k: int = 8) -> dict:
+    """CLIP-based k-nearest images. First call per job embeds all images (slow)."""
+    from app.similarity import similar
+    p = job_dir(job_id)
+    return {"stem": stem, "k": k, "items": similar(p, stem, k=k)}
+
+
+@app.post("/api/jobs/{job_id}/propagate/{stem}")
+def job_propagate(job_id: str, stem: str, k: int = 5, threshold: float = 0.92) -> dict:
+    """Copy this image's shapes onto the k most similar *unreviewed* images."""
+    from app.similarity import propagate
+    from app.metrics import append_event
+    p = job_dir(job_id)
+    if image_path_for_stem(p, stem) is None:
+        raise HTTPException(404, f"image {stem} not found")
+    shapes = load_shapes(p, stem)
+    if not shapes:
+        raise HTTPException(400, "source image has no shapes to propagate")
+    reviews = load_reviews(job_id)
+    results = propagate(p, stem, shapes, reviews, k=k, threshold=threshold)
+    for r in results:
+        if r["applied"]:
+            redraw_annotated(p, r["stem"])
+    n_applied = sum(1 for r in results if r["applied"])
+    append_event(p, "propagate", {
+        "source": stem, "k": k, "threshold": threshold,
+        "n_applied": n_applied, "n_shapes": len(shapes),
+        "targets": [{"stem": r["stem"], "score": r["score"], "applied": r["applied"]} for r in results],
+    })
+    return {"source": stem, "n_applied": n_applied, "results": results}
+
+
 @app.get("/api/jobs/{job_id}/metrics")
 def job_metrics(job_id: str) -> dict:
     """Dashboard data: per-job labeling speed, correction rate, model history."""
