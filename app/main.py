@@ -92,26 +92,50 @@ def image_path_for_stem(p: Path, stem: str) -> Path | None:
     return None
 
 
-def redraw_annotated(p: Path, stem: str) -> None:
-    """Regenerate annotated jpg for a single image from its current label file."""
-    src = image_path_for_stem(p, stem)
-    if src is None:
-        return
-    lbl_path = p / "labels" / f"{stem}.txt"
-    img = Image.open(src).convert("RGB")
-    draw = ImageDraw.Draw(img)
-    w, h = img.size
-    if lbl_path.exists():
-        for line in lbl_path.read_text().splitlines():
+def shapes_path(p: Path, stem: str) -> Path:
+    d = p / "shapes"
+    d.mkdir(exist_ok=True)
+    return d / f"{stem}.json"
+
+
+def load_shapes(p: Path, stem: str) -> list[dict]:
+    """Return list of shapes for an image. Falls back to deriving box-shapes
+    from the YOLO label file when no sidecar has been written yet."""
+    sp = shapes_path(p, stem)
+    if sp.exists():
+        return json.loads(sp.read_text())
+    lbl = p / "labels" / f"{stem}.txt"
+    out: list[dict] = []
+    if lbl.exists():
+        for line in lbl.read_text().splitlines():
             parts = line.strip().split()
             if len(parts) < 5:
                 continue
-            _cls, cx, cy, bw, bh = parts[:5]
-            cx, cy, bw, bh = float(cx), float(cy), float(bw), float(bh)
-            x1 = (cx - bw / 2) * w
-            y1 = (cy - bh / 2) * h
-            x2 = (cx + bw / 2) * w
-            y2 = (cy + bh / 2) * h
+            cls, cx, cy, bw, bh = parts[:5]
+            conf = float(parts[5]) if len(parts) >= 6 else None
+            out.append({
+                "shape": "box", "cls": int(cls),
+                "cx": float(cx), "cy": float(cy),
+                "w": float(bw), "h": float(bh), "conf": conf,
+            })
+    return out
+
+
+def redraw_annotated(p: Path, stem: str) -> None:
+    """Regenerate annotated jpg from the shapes sidecar (or bbox fallback)."""
+    src = image_path_for_stem(p, stem)
+    if src is None:
+        return
+    img = Image.open(src).convert("RGB")
+    draw = ImageDraw.Draw(img)
+    W, H = img.size
+    for s in load_shapes(p, stem):
+        cx, cy, w, h = s["cx"] * W, s["cy"] * H, s["w"] * W, s["h"] * H
+        x1, y1, x2, y2 = cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2
+        if s.get("shape") == "circle":
+            r = min(w, h) / 2
+            draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline=(227, 75, 58), width=3)
+        else:
             draw.rectangle([x1, y1, x2, y2], outline=(227, 75, 58), width=3)
     img.save(p / "annotated" / f"{stem}.jpg", quality=85)
 
@@ -135,7 +159,8 @@ class JobStatus(BaseModel):
     error: str | None = None
 
 
-class Box(BaseModel):
+class Shape(BaseModel):
+    shape: Literal["box", "circle"] = "box"
     cls: int = 0
     cx: float
     cy: float
@@ -145,7 +170,7 @@ class Box(BaseModel):
 
 
 class BoxesPayload(BaseModel):
-    boxes: list[Box]
+    boxes: list[Shape]
 
 
 # --- job lifecycle -----------------------------------------------------
@@ -319,23 +344,9 @@ def get_original(job_id: str, name: str):
 # --- review / edit -----------------------------------------------------
 @app.get("/api/jobs/{job_id}/boxes/{stem}")
 def get_boxes(job_id: str, stem: str) -> dict:
-    p = job_dir(job_id) / "labels" / f"{stem}.txt"
+    p = job_dir(job_id)
     reviews = load_reviews(job_id)
-    boxes: list[dict] = []
-    if p.exists():
-        for line in p.read_text().splitlines():
-            parts = line.strip().split()
-            if len(parts) < 5:
-                continue
-            cls, cx, cy, bw, bh = parts[:5]
-            conf = float(parts[5]) if len(parts) >= 6 else None
-            boxes.append({
-                "cls": int(cls),
-                "cx": float(cx), "cy": float(cy),
-                "w": float(bw), "h": float(bh),
-                "conf": conf,
-            })
-    return {"stem": stem, "boxes": boxes, "reviewed": bool(reviews.get(stem, False))}
+    return {"stem": stem, "boxes": load_shapes(p, stem), "reviewed": bool(reviews.get(stem, False))}
 
 
 @app.put("/api/jobs/{job_id}/boxes/{stem}")
@@ -343,19 +354,30 @@ def save_boxes(job_id: str, stem: str, payload: BoxesPayload) -> dict:
     p = job_dir(job_id)
     if image_path_for_stem(p, stem) is None:
         raise HTTPException(404, f"image {stem} not found")
+    shapes: list[dict] = []
     lines: list[str] = []
     for b in payload.boxes:
         cx = max(0.0, min(1.0, b.cx))
         cy = max(0.0, min(1.0, b.cy))
         w = max(0.001, min(1.0, b.w))
         h = max(0.001, min(1.0, b.h))
+        # circles are square by construction, so their bbox (== w == h == 2r)
+        # still represents them exactly — keeps YOLO label file trainable.
+        if b.shape == "circle":
+            r = min(w, h) / 2
+            w = h = 2 * r
+        shapes.append({
+            "shape": b.shape, "cls": b.cls,
+            "cx": cx, "cy": cy, "w": w, "h": h, "conf": b.conf,
+        })
         if b.conf is not None:
             lines.append(f"{b.cls} {cx:.6f} {cy:.6f} {w:.6f} {h:.6f} {b.conf:.4f}")
         else:
             lines.append(f"{b.cls} {cx:.6f} {cy:.6f} {w:.6f} {h:.6f}")
     (p / "labels" / f"{stem}.txt").write_text("\n".join(lines))
+    shapes_path(p, stem).write_text(json.dumps(shapes, indent=2))
     redraw_annotated(p, stem)
-    return {"stem": stem, "n_boxes": len(lines)}
+    return {"stem": stem, "n_boxes": len(lines), "n_circles": sum(1 for s in shapes if s["shape"] == "circle")}
 
 
 @app.post("/api/jobs/{job_id}/review/{stem}")
@@ -410,24 +432,46 @@ def download_final(job_id: str):
     if not approved:
         raise HTTPException(400, "no images reviewed yet")
     buf = io.BytesIO()
+    circles_csv = io.StringIO()
+    circ_w = csv.writer(circles_csv)
+    circ_w.writerow(["image", "class", "cx_norm", "cy_norm", "r_norm", "cx_px", "cy_px", "r_px", "img_w", "img_h"])
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("classes.txt", "apple\n")
         zf.writestr("README.txt",
                     f"Curated export from job {job_id}\n"
-                    f"{len(approved)} reviewed images with YOLO-format labels.\n")
+                    f"{len(approved)} reviewed images.\n"
+                    f"- labels/   YOLO-format bounding boxes (trainable directly)\n"
+                    f"- shapes/   full shape JSON per image (box | circle)\n"
+                    f"- circles.csv   all circle annotations in pixel + normalized coords\n")
         for stem in approved:
-            img = image_path_for_stem(p, stem)
+            img_p = image_path_for_stem(p, stem)
             lbl = p / "labels" / f"{stem}.txt"
-            if img is None or not lbl.exists():
+            if img_p is None or not lbl.exists():
                 continue
-            zf.write(img, arcname=f"images/{img.name}")
-            # strip confidence column for final training labels
+            zf.write(img_p, arcname=f"images/{img_p.name}")
             cleaned = []
             for line in lbl.read_text().splitlines():
                 parts = line.strip().split()
                 if len(parts) >= 5:
                     cleaned.append(" ".join(parts[:5]))
             zf.writestr(f"labels/{stem}.txt", "\n".join(cleaned))
+            shapes = load_shapes(p, stem)
+            zf.writestr(f"shapes/{stem}.json", json.dumps(shapes, indent=2))
+            # circle rows (pixel coords need image dimensions)
+            if any(s.get("shape") == "circle" for s in shapes):
+                with Image.open(img_p) as im:
+                    W, H = im.size
+                for s in shapes:
+                    if s.get("shape") != "circle":
+                        continue
+                    r_norm = min(s["w"], s["h"]) / 2
+                    circ_w.writerow([
+                        img_p.name, s["cls"],
+                        f"{s['cx']:.6f}", f"{s['cy']:.6f}", f"{r_norm:.6f}",
+                        f"{s['cx'] * W:.1f}", f"{s['cy'] * H:.1f}",
+                        f"{r_norm * min(W, H):.1f}", W, H,
+                    ])
+        zf.writestr("circles.csv", circles_csv.getvalue())
     buf.seek(0)
     return StreamingResponse(
         buf, media_type="application/zip",

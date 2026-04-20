@@ -11,10 +11,11 @@ const state = {
   sort: "name",
   view: "gallery",     // "gallery" | "review"
   reviewIdx: 0,
-  boxes: [],           // current editor boxes in normalized coords
+  boxes: [],           // current shapes in normalized coords: {shape, cls, cx, cy, w, h, conf}
   selected: -1,
   dirty: false,
   imgSize: { w: 0, h: 0 },
+  drawMode: "box",     // "box" | "circle"
 };
 
 const $ = (id) => document.getElementById(id);
@@ -170,7 +171,7 @@ async function loadReviewImage() {
   const loader = new Promise((res, rej) => { img.onload = res; img.onerror = rej; });
   img.src = `/api/jobs/${state.jobId}/original/${item.name}`;
   const [, bx] = await Promise.all([loader, fetch(`/api/jobs/${state.jobId}/boxes/${item.stem}`).then(r => r.json())]);
-  state.boxes = bx.boxes.map(b => ({ ...b }));
+  state.boxes = bx.boxes.map(b => ({ shape: "box", ...b }));
   state.selected = -1;
   state.dirty = false;
   resizeCanvas();
@@ -180,12 +181,16 @@ async function loadReviewImage() {
 function resizeCanvas() {
   const img = $("reviewImg");
   const canvas = $("reviewCanvas");
-  const r = img.getBoundingClientRect();
-  canvas.width = r.width;
-  canvas.height = r.height;
-  canvas.style.width = r.width + "px";
-  canvas.style.height = r.height + "px";
-  state.imgSize = { w: r.width, h: r.height };
+  const wrap = $("canvasWrap");
+  const ir = img.getBoundingClientRect();
+  const wr = wrap.getBoundingClientRect();
+  canvas.width = ir.width;
+  canvas.height = ir.height;
+  canvas.style.width = ir.width + "px";
+  canvas.style.height = ir.height + "px";
+  canvas.style.left = (ir.left - wr.left) + "px";
+  canvas.style.top = (ir.top - wr.top) + "px";
+  state.imgSize = { w: ir.width, h: ir.height };
 }
 window.addEventListener("resize", () => { if (state.view === "review") { resizeCanvas(); drawBoxes(); } });
 
@@ -209,17 +214,32 @@ function drawBoxes() {
     ctx.lineWidth = isSel ? 3 : 2;
     ctx.strokeStyle = isSel ? "#2d9c5a" : "#e34b3a";
     ctx.fillStyle = isSel ? "rgba(45,156,90,0.15)" : "rgba(227,75,58,0.08)";
-    ctx.fillRect(x, y, width, height);
-    ctx.strokeRect(x, y, width, height);
-    if (isSel) {
-      // corner handles
-      ctx.fillStyle = "#2d9c5a";
-      [[x, y], [x + width, y], [x, y + height], [x + width, y + height]].forEach(([hx, hy]) => {
-        ctx.fillRect(hx - 4, hy - 4, 8, 8);
-      });
+    if (b.shape === "circle") {
+      const cx = x + width / 2, cy = y + height / 2;
+      const r = Math.min(width, height) / 2;
+      ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.stroke();
+      if (isSel) {
+        ctx.fillStyle = "#2d9c5a";
+        // 4 cardinal handles for radius resize
+        [[cx + r, cy], [cx - r, cy], [cx, cy + r], [cx, cy - r]].forEach(([hx, hy]) => {
+          ctx.fillRect(hx - 4, hy - 4, 8, 8);
+        });
+      }
+    } else {
+      ctx.fillRect(x, y, width, height);
+      ctx.strokeRect(x, y, width, height);
+      if (isSel) {
+        ctx.fillStyle = "#2d9c5a";
+        [[x, y], [x + width, y], [x, y + height], [x + width, y + height]].forEach(([hx, hy]) => {
+          ctx.fillRect(hx - 4, hy - 4, 8, 8);
+        });
+      }
     }
   });
-  $("boxCount").textContent = `${state.boxes.length} boxes`;
+  const nc = state.boxes.filter(b => b.shape === "circle").length;
+  const nb = state.boxes.length - nc;
+  $("boxCount").textContent = `${nb} boxes · ${nc} circles`;
 }
 
 /* ---- mouse interaction ---- */
@@ -231,26 +251,46 @@ function pxToNorm(x, y) {
 }
 
 function hitTest(px, py) {
-  // corners first (for currently-selected), then body (topmost)
+  // handles on the currently-selected shape first
   if (state.selected >= 0) {
     const b = state.boxes[state.selected];
     const { x, y, width, height } = boxToPx(b);
-    const corners = [
-      { c: "nw", cx: x, cy: y },
-      { c: "ne", cx: x + width, cy: y },
-      { c: "sw", cx: x, cy: y + height },
-      { c: "se", cx: x + width, cy: y + height },
-    ];
-    for (const c of corners) {
-      if (Math.abs(px - c.cx) <= 6 && Math.abs(py - c.cy) <= 6) {
-        return { type: "corner", idx: state.selected, corner: c.c };
+    if (b.shape === "circle") {
+      const cx = x + width / 2, cy = y + height / 2, r = Math.min(width, height) / 2;
+      const handles = [
+        { c: "e", hx: cx + r, hy: cy },
+        { c: "w", hx: cx - r, hy: cy },
+        { c: "s", hx: cx, hy: cy + r },
+        { c: "n", hx: cx, hy: cy - r },
+      ];
+      for (const h of handles) {
+        if (Math.abs(px - h.hx) <= 6 && Math.abs(py - h.hy) <= 6) {
+          return { type: "corner", idx: state.selected, corner: h.c };
+        }
+      }
+    } else {
+      const corners = [
+        { c: "nw", hx: x, hy: y },
+        { c: "ne", hx: x + width, hy: y },
+        { c: "sw", hx: x, hy: y + height },
+        { c: "se", hx: x + width, hy: y + height },
+      ];
+      for (const h of corners) {
+        if (Math.abs(px - h.hx) <= 6 && Math.abs(py - h.hy) <= 6) {
+          return { type: "corner", idx: state.selected, corner: h.c };
+        }
       }
     }
   }
+  // body test (topmost first)
   for (let i = state.boxes.length - 1; i >= 0; i--) {
-    const { x, y, width, height } = boxToPx(state.boxes[i]);
-    if (px >= x && px <= x + width && py >= y && py <= y + height) {
-      return { type: "body", idx: i };
+    const b = state.boxes[i];
+    const { x, y, width, height } = boxToPx(b);
+    if (b.shape === "circle") {
+      const cx = x + width / 2, cy = y + height / 2, r = Math.min(width, height) / 2;
+      if ((px - cx) ** 2 + (py - cy) ** 2 <= r * r) return { type: "body", idx: i };
+    } else {
+      if (px >= x && px <= x + width && py >= y && py <= y + height) return { type: "body", idx: i };
     }
   }
   return { type: "empty" };
@@ -277,11 +317,14 @@ function setupCanvas() {
       drag.orig = { ...state.boxes[hit.idx] };
       drag.start = pxToNorm(px, py);
     } else {
-      // draw new box
+      // draw new shape in the current mode
       state.selected = -1;
       drag.mode = "draw";
       drag.start = pxToNorm(px, py);
-      state.boxes.push({ cls: 0, cx: drag.start.x, cy: drag.start.y, w: 0, h: 0, conf: null });
+      state.boxes.push({
+        shape: state.drawMode, cls: 0,
+        cx: drag.start.x, cy: drag.start.y, w: 0, h: 0, conf: null,
+      });
       drag.boxIdx = state.boxes.length - 1;
     }
     drawBoxes();
@@ -294,29 +337,48 @@ function setupCanvas() {
     const py = e.clientY - rect.top;
     const n = pxToNorm(px, py);
 
+    const b = state.boxes[drag.boxIdx];
+    const aspect = state.imgSize.w / state.imgSize.h;  // so circles look round in px
+
     if (drag.mode === "draw") {
-      const b = state.boxes[drag.boxIdx];
-      const x1 = Math.min(drag.start.x, n.x), y1 = Math.min(drag.start.y, n.y);
-      const x2 = Math.max(drag.start.x, n.x), y2 = Math.max(drag.start.y, n.y);
-      b.cx = (x1 + x2) / 2; b.cy = (y1 + y2) / 2;
-      b.w = x2 - x1; b.h = y2 - y1;
+      if (b.shape === "circle") {
+        // drag.start is the center; distance → radius (in px-equivalent norm)
+        const dx = (n.x - drag.start.x) * state.imgSize.w;
+        const dy = (n.y - drag.start.y) * state.imgSize.h;
+        const rpx = Math.sqrt(dx * dx + dy * dy);
+        b.cx = drag.start.x; b.cy = drag.start.y;
+        b.w = (2 * rpx) / state.imgSize.w;
+        b.h = (2 * rpx) / state.imgSize.h;
+      } else {
+        const x1 = Math.min(drag.start.x, n.x), y1 = Math.min(drag.start.y, n.y);
+        const x2 = Math.max(drag.start.x, n.x), y2 = Math.max(drag.start.y, n.y);
+        b.cx = (x1 + x2) / 2; b.cy = (y1 + y2) / 2;
+        b.w = x2 - x1; b.h = y2 - y1;
+      }
     } else if (drag.mode === "move") {
-      const b = state.boxes[drag.boxIdx];
       b.cx = Math.max(b.w / 2, Math.min(1 - b.w / 2, drag.orig.cx + (n.x - drag.start.x)));
       b.cy = Math.max(b.h / 2, Math.min(1 - b.h / 2, drag.orig.cy + (n.y - drag.start.y)));
     } else if (drag.mode === "resize") {
-      const b = state.boxes[drag.boxIdx];
       const o = drag.orig;
-      let x1 = o.cx - o.w / 2, y1 = o.cy - o.h / 2;
-      let x2 = o.cx + o.w / 2, y2 = o.cy + o.h / 2;
-      if (drag.corner.includes("n")) y1 = n.y;
-      if (drag.corner.includes("s")) y2 = n.y;
-      if (drag.corner.includes("w")) x1 = n.x;
-      if (drag.corner.includes("e")) x2 = n.x;
-      [x1, x2] = [Math.min(x1, x2), Math.max(x1, x2)];
-      [y1, y2] = [Math.min(y1, y2), Math.max(y1, y2)];
-      b.cx = (x1 + x2) / 2; b.cy = (y1 + y2) / 2;
-      b.w = Math.max(0.005, x2 - x1); b.h = Math.max(0.005, y2 - y1);
+      if (b.shape === "circle") {
+        // radius = distance from center (in px), keeps center fixed
+        const dx = (n.x - o.cx) * state.imgSize.w;
+        const dy = (n.y - o.cy) * state.imgSize.h;
+        const rpx = Math.max(4, Math.sqrt(dx * dx + dy * dy));
+        b.w = (2 * rpx) / state.imgSize.w;
+        b.h = (2 * rpx) / state.imgSize.h;
+      } else {
+        let x1 = o.cx - o.w / 2, y1 = o.cy - o.h / 2;
+        let x2 = o.cx + o.w / 2, y2 = o.cy + o.h / 2;
+        if (drag.corner.includes("n")) y1 = n.y;
+        if (drag.corner.includes("s")) y2 = n.y;
+        if (drag.corner.includes("w")) x1 = n.x;
+        if (drag.corner.includes("e")) x2 = n.x;
+        [x1, x2] = [Math.min(x1, x2), Math.max(x1, x2)];
+        [y1, y2] = [Math.min(y1, y2), Math.max(y1, y2)];
+        b.cx = (x1 + x2) / 2; b.cy = (y1 + y2) / 2;
+        b.w = Math.max(0.005, x2 - x1); b.h = Math.max(0.005, y2 - y1);
+      }
     }
     drawBoxes();
   });
@@ -434,6 +496,24 @@ function wire() {
   $("approveBtn").addEventListener("click", approve);
   $("exitReviewBtn").addEventListener("click", () => { switchView("gallery"); renderGrid(); });
 
+  document.querySelectorAll(".mode-toggle .mode").forEach(btn => {
+    btn.addEventListener("click", () => {
+      state.drawMode = btn.dataset.mode;
+      document.querySelectorAll(".mode-toggle .mode").forEach(b => b.classList.toggle("active", b === btn));
+    });
+  });
+  $("convertBtn").addEventListener("click", () => {
+    if (state.selected < 0) return;
+    const b = state.boxes[state.selected];
+    b.shape = b.shape === "circle" ? "box" : "circle";
+    if (b.shape === "circle") {
+      // square the bbox so circle == 2r x 2r
+      const r = Math.min(b.w, b.h) / 2;
+      b.w = 2 * r; b.h = 2 * r;
+    }
+    markDirty(); drawBoxes();
+  });
+
   document.addEventListener("keydown", (e) => {
     if (state.view !== "review") return;
     if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
@@ -443,6 +523,9 @@ function wire() {
     else if (e.key === "ArrowLeft" || e.key === "p" || e.key === "P") navigate(-1);
     else if (e.key === "s" || e.key === "S") saveBoxes();
     else if (e.key === "a" || e.key === "A") approve();
+    else if (e.key === "b" || e.key === "B") { state.drawMode = "box"; document.querySelectorAll(".mode-toggle .mode").forEach(b => b.classList.toggle("active", b.dataset.mode === "box")); }
+    else if (e.key === "c" || e.key === "C") { state.drawMode = "circle"; document.querySelectorAll(".mode-toggle .mode").forEach(b => b.classList.toggle("active", b.dataset.mode === "circle")); }
+    else if (e.key === "t" || e.key === "T") { $("convertBtn").click(); }
     else if (e.key === "Escape") { state.selected = -1; drawBoxes(); }
   });
 

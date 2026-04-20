@@ -104,16 +104,26 @@ Open http://127.0.0.1:8765. Flow:
    with/without/reviewed, sort by box count.
 4. **Review** — click any thumbnail (or hit *Start review*) to open the full
    editor:
-   - drag on empty area → **draw** a box
-   - click a box → select; drag corners to **resize**; drag body to **move**
-   - `Delete` / `Backspace` removes the selected box
+   - Toggle **Box** / **Circle** mode in the toolbar (or press `B` / `C`)
+   - Drag on empty area to draw — box uses diagonal, circle uses center→edge
+   - Click a shape to select; drag body to **move**, drag corner/cardinal
+     handle to **resize**
+   - `T` toggles the selected shape between box and circle
+   - `Delete` / `Backspace` removes the selected shape
    - `S` save · `A` approve (saves then marks reviewed and advances) ·
      `N` / `→` next · `P` / `←` prev · `Esc` deselect
+
+   Circles are stored **both** as their true (cx, cy, radius) in a shape
+   sidecar *and* as a square bbox in the YOLO label file — so the same
+   dataset stays trainable with standard YOLO while preserving the exact
+   radius for size analysis.
 5. **Export** — three downloads from the gallery header:
    - *CSV* — all raw detections
    - *Labels .zip* — every image's YOLO-format labels + CSV
-   - *Final reviewed .zip* — only images you approved, with your edited
-     labels, ready to train on (includes `classes.txt`)
+   - *Final reviewed .zip* — only images you approved, including
+     `labels/` (YOLO bboxes), `shapes/<stem>.json` (full shape types),
+     `circles.csv` (cx, cy, r in both normalized and pixel coords),
+     `classes.txt`, and a README
 
 Endpoints:
 

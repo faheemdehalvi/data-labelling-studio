@@ -83,6 +83,11 @@
       <span id="reviewStatus" class="badge">unreviewed</span>
     </div>
     <div class="review-actions">
+      <div class="mode-toggle">
+        <button class="btn mode active" data-mode="box" title="B">▭ Box</button>
+        <button class="btn mode" data-mode="circle" title="C">◯ Circle</button>
+        <button id="convertBtn" class="btn ghost" title="T">Toggle shape</button>
+      </div>
       <button id="prevBtn" class="btn" title="←">← Prev</button>
       <button id="saveBtn" class="btn primary">Save</button>
       <button id="approveBtn" class="btn primary approve">Approve ✓</button>
@@ -91,7 +96,7 @@
     </div>
   </div>
   <div class="edit-hint muted">
-    <b>Drag</b> on empty area to draw · <b>Click</b> a box to select · <b>Drag corner</b> to resize · <b>Delete / Backspace</b> to remove · <b>N / P</b> next/prev · <b>A</b> approve · <b>S</b> save
+    <b>Drag</b> to draw (box: diag · circle: center→edge) · <b>Click</b> shape to select · <b>Drag corner</b> to resize · <b>B/C</b> mode · <b>T</b> toggle shape · <b>Del</b> remove · <b>N/P</b> next/prev · <b>A</b> approve · <b>S</b> save
   </div>
   <div class="canvas-wrap" id="canvasWrap">
     <img id="reviewImg" alt="" />

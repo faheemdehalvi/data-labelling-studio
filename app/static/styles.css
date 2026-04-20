@@ -98,7 +98,11 @@ section { padding: 24px 32px; max-width: 1400px; margin: 0 auto; }
   gap: 12px; flex-wrap: wrap; margin-bottom: 10px;
 }
 .review-info { display: flex; gap: 14px; align-items: center; font-size: 14px; }
-.review-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.review-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.mode-toggle { display: flex; gap: 4px; padding: 2px; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; }
+.mode-toggle .mode { padding: 6px 10px; border: none; background: transparent; color: var(--muted); }
+.mode-toggle .mode.active { background: var(--panel-2); color: var(--fg); }
+.mode-toggle .btn.ghost { padding: 6px 10px; }
 .edit-hint { font-size: 12px; margin-bottom: 10px; }
 .edit-hint b { color: var(--fg); }
 
@@ -106,13 +110,15 @@ section { padding: 24px 32px; max-width: 1400px; margin: 0 auto; }
   position: relative;
   background: #000; border: 1px solid var(--border); border-radius: 10px;
   overflow: hidden;
-  display: flex; justify-content: center; align-items: center;
-  min-height: 300px;
+  width: fit-content;
+  max-width: 100%;
+  margin: 0 auto;
 }
-#reviewImg { display: block; max-width: 100%; max-height: calc(100vh - 280px); user-select: none; -webkit-user-drag: none; }
+#reviewImg { display: block; max-width: 100%; max-height: calc(100vh - 260px); user-select: none; -webkit-user-drag: none; }
 #reviewCanvas {
-  position: absolute; top: 0; left: 0;
+  position: absolute;
   cursor: crosshair;
+  touch-action: none;
 }
 .review-foot {
   display: flex; justify-content: space-between; margin-top: 10px; font-size: 13px;
