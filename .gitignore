@@ -12,6 +12,7 @@ runs/
 # track the shipped fine-tuned weights but ignore other .pt files
 *.pt
 !models/apple_yolo11n.pt
+!models/apple_yolo11n_seg.pt
 
 # os / editor
 .DS_Store

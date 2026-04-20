@@ -38,7 +38,11 @@ from PIL import Image, ImageDraw
 from pydantic import BaseModel
 
 REPO = Path(__file__).resolve().parent.parent
-WEIGHTS = REPO / "models" / "apple_yolo11n.pt"
+# Prefer the segmentation-trained weights (→ precise circles via min-enclosing-circle
+# on predicted masks). Fall back to the earlier bbox-only weights if seg is absent.
+SEG_WEIGHTS = REPO / "models" / "apple_yolo11n_seg.pt"
+DET_WEIGHTS = REPO / "models" / "apple_yolo11n.pt"
+WEIGHTS = SEG_WEIGHTS if SEG_WEIGHTS.exists() else DET_WEIGHTS
 JOBS_ROOT = REPO / "runs" / "webapp"
 JOBS_ROOT.mkdir(parents=True, exist_ok=True)
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
@@ -231,17 +235,20 @@ def _run_inference(job_id: str) -> None:
     p = job_dir(job_id)
     meta = load_meta(job_id)
     try:
+        import cv2
+        import numpy as np
         import torch
         device = 0 if torch.cuda.is_available() else "cpu"
         model = get_model()
+        is_seg = getattr(model, "task", "") == "segment"
         images = sorted(x for x in (p / "images").iterdir() if x.suffix.lower() in IMG_EXTS)
         meta.update({"total": len(images), "processed": 0, "detections": 0, "status": "running"})
         save_meta(job_id, meta)
 
         csv_path = p / "predictions.csv"
         with csv_path.open("w", newline="", encoding="utf-8") as fp:
-            w = csv.writer(fp)
-            w.writerow(["image", "class", "confidence", "x1", "y1", "x2", "y2"])
+            cw = csv.writer(fp)
+            cw.writerow(["image", "class", "confidence", "x1", "y1", "x2", "y2", "cx", "cy", "r"])
 
             batch = 16
             for i in range(0, len(images), batch):
@@ -253,23 +260,44 @@ def _run_inference(job_id: str) -> None:
                 for path_str, r in zip(chunk, results):
                     pth = Path(path_str)
                     lines: list[str] = []
+                    shapes: list[dict] = []
                     n = 0
                     if r.boxes is not None and len(r.boxes) > 0:
                         xyxy = r.boxes.xyxy.cpu().numpy()
                         confs = r.boxes.conf.cpu().numpy()
                         classes = r.boxes.cls.cpu().numpy().astype(int)
-                        h, w_ = r.orig_shape
-                        for (x1, y1, x2, y2), c, cls in zip(xyxy, confs, classes):
-                            w.writerow([pth.name, int(cls), f"{c:.4f}",
-                                        f"{x1:.1f}", f"{y1:.1f}", f"{x2:.1f}", f"{y2:.1f}"])
-                            cx = (x1 + x2) / 2 / w_
-                            cy = (y1 + y2) / 2 / h
-                            bw = (x2 - x1) / w_
-                            bh = (y2 - y1) / h
-                            lines.append(f"{int(cls)} {cx:.6f} {cy:.6f} {bw:.6f} {bh:.6f} {c:.4f}")
+                        H, W = r.orig_shape
+                        polys = r.masks.xy if (is_seg and r.masks is not None) else [None] * len(xyxy)
+                        for (x1, y1, x2, y2), c, cls, poly in zip(xyxy, confs, classes, polys):
+                            # derive a tight circle: from mask contour if available,
+                            # otherwise inscribed in the bbox (fallback).
+                            if poly is not None and len(poly) >= 3:
+                                (ccx, ccy), radius = cv2.minEnclosingCircle(poly.astype(np.float32))
+                                cx_px, cy_px, r_px = float(ccx), float(ccy), float(radius)
+                            else:
+                                cx_px = (x1 + x2) / 2
+                                cy_px = (y1 + y2) / 2
+                                r_px = min(x2 - x1, y2 - y1) / 2
+                            cx = cx_px / W
+                            cy = cy_px / H
+                            # store as square bbox of side 2r so YOLO label stays trainable
+                            side_w = 2 * r_px / W
+                            side_h = 2 * r_px / H
+                            shapes.append({
+                                "shape": "circle", "cls": int(cls),
+                                "cx": cx, "cy": cy, "w": side_w, "h": side_h,
+                                "conf": float(c),
+                            })
+                            lines.append(f"{int(cls)} {cx:.6f} {cy:.6f} {side_w:.6f} {side_h:.6f} {c:.4f}")
+                            cw.writerow([
+                                pth.name, int(cls), f"{c:.4f}",
+                                f"{x1:.1f}", f"{y1:.1f}", f"{x2:.1f}", f"{y2:.1f}",
+                                f"{cx_px:.1f}", f"{cy_px:.1f}", f"{r_px:.1f}",
+                            ])
                         n = len(xyxy)
                     (p / "labels" / f"{pth.stem}.txt").write_text("\n".join(lines))
-                    r.save(filename=str(p / "annotated" / f"{pth.stem}.jpg"))
+                    shapes_path(p, pth.stem).write_text(json.dumps(shapes, indent=2))
+                    redraw_annotated(p, pth.stem)
                     meta["processed"] += 1
                     meta["detections"] += n
                 save_meta(job_id, meta)

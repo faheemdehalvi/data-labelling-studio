@@ -1,9 +1,13 @@
-# Apple Bounding Box Predictor (YOLO11 + MinneApple)
+# Apple Bounding Circle Predictor (YOLO11-seg + MinneApple)
 
-Fine-tunes **YOLO11n** on the [MinneApple](https://conservancy.umn.edu/handle/11299/206575)
-detection dataset so it can draw bounding boxes around apples in
-orchard / apple-tree imagery, then runs batch inference over thousands of
-unlabeled images.
+Fine-tunes **YOLO11n-seg** on the [MinneApple](https://conservancy.umn.edu/handle/11299/206575)
+dataset so it can draw tight **bounding circles** (min-enclosing-circle fit
+over the predicted instance mask) around apples in orchard imagery. Circles
+capture size/diameter directly — better than inscribed bboxes — so the
+exports are usable for size-aware analysis and training.
+
+The earlier bbox-only pipeline is still in-repo: pass the `apple_yolo11n.pt`
+detection weights instead of `apple_yolo11n_seg.pt` and you get bounding boxes.
 
 Based on the dataset published with
 [nicolaihaeni/MinneApple](https://github.com/nicolaihaeni/MinneApple) — this
@@ -13,13 +17,18 @@ repo is a self-contained YOLO training + inference pipeline, not a fork.
 
 ```
 scripts/
-  convert_minneapple.py   # instance-mask PNGs  ->  YOLO bbox txt
-  train.py                # fine-tune YOLO11n
-  predict.py              # batch inference over a folder (3–4k images)
+  convert_minneapple.py      # masks -> YOLO bbox (detection)
+  convert_minneapple_seg.py  # masks -> YOLO polygons (segmentation)
+  train.py                   # fine-tune any YOLO11 variant
+  predict.py                 # batch inference, emits circles + bboxes
 data/
-  detection/              # raw MinneApple (downloaded)
-  yolo/                   # converted YOLO-format dataset
-runs/                     # training + prediction outputs
+  detection/                 # raw MinneApple (downloaded)
+  yolo/                      # converted bbox dataset
+  yolo_seg/                  # converted segmentation dataset (polygons)
+runs/                        # training + prediction outputs
+models/
+  apple_yolo11n.pt           # bbox-only weights
+  apple_yolo11n_seg.pt       # seg weights (circles via min-enclosing-circle)
 ```
 
 ## Setup
@@ -44,24 +53,35 @@ Expected layout after extract: `data/detection/train/images/*.png` and
 
 ## 2. Convert to YOLO format
 
-Masks encode instance IDs per pixel; we derive tight bboxes from each ID.
+Instance masks encode one ID per apple. Pick one conversion:
 
 ```bash
+# bbox (detection) — faster training, inscribed circles at inference
 python scripts/convert_minneapple.py \
-    --src data/detection/train \
-    --dst data/yolo \
-    --val-frac 0.15
+    --src data/detection/train --dst data/yolo --val-frac 0.15
+
+# segmentation (polygons) — true shape-aware circles via min-enclosing-circle
+python scripts/convert_minneapple_seg.py \
+    --src data/detection/train --dst data/yolo_seg --val-frac 0.15
 ```
 
-## 3. Fine-tune YOLO11n
+## 3. Fine-tune
 
+Detection (bbox):
 ```bash
-python scripts/train.py --data data/yolo/data.yaml --epochs 30 --batch 8 --device 0
+python scripts/train.py --data data/yolo/data.yaml --model yolo11n.pt \
+    --epochs 30 --batch 8 --device 0
 ```
 
-Best weights land at `runs/detect/runs/apple/yolo11n_minneapple/weights/best.pt`.
-A ready-to-use checkpoint is already shipped at `models/apple_yolo11n.pt`
-(10 epochs, val mAP50 ≈ 0.77 on MinneApple).
+Segmentation (circles — recommended):
+```bash
+python scripts/train.py --data data/yolo_seg/data.yaml --model yolo11n-seg.pt \
+    --epochs 15 --batch 4 --device 0 --name yolo11n_seg_minneapple
+```
+
+Seg needs roughly 2× the GPU memory of bbox for the same batch, so on a
+6 GB card drop `--batch` to 4. Ready-to-use weights ship at
+`models/apple_yolo11n.pt` (bbox) and `models/apple_yolo11n_seg.pt` (seg).
 
 ## 4. Batch inference on your own images
 
@@ -69,7 +89,7 @@ Point it at a folder (recursive) of 3 000–4 000 apple-tree images:
 
 ```bash
 python scripts/predict.py \
-    --weights models/apple_yolo11n.pt \
+    --weights models/apple_yolo11n_seg.pt \
     --source  path/to/your/images \
     --out     runs/predict \
     --save-images
@@ -77,10 +97,18 @@ python scripts/predict.py \
 
 Outputs:
 
-- `runs/predict/predictions.csv` — one row per detected box
+- `runs/predict/circles.csv` — one row per apple
+  `(image, class, confidence, cx_px, cy_px, r_px, img_w, img_h)` — this is
+  the one you want for size analysis
+- `runs/predict/predictions.csv` — flat bbox CSV
   `(image, class, confidence, x1, y1, x2, y2)`
-- `runs/predict/labels/<stem>.txt` — YOLO-format boxes per image
-- `runs/predict/annotated/<stem>.jpg` — drawn boxes (only with `--save-images`)
+- `runs/predict/labels/<stem>.txt` — YOLO-format *square* bbox per apple
+  (side = 2·r) so the labels remain trainable with stock YOLO
+- `runs/predict/annotated/<stem>.jpg` — drawn detections (only with `--save-images`)
+
+With seg weights the circles come from `cv2.minEnclosingCircle` on the
+predicted instance mask — tight and shape-aware. With bbox-only weights the
+circle is inscribed in the predicted bbox (coarser, but still usable).
 
 ## 5. Web app (upload → label → review)
 

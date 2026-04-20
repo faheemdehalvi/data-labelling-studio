@@ -15,7 +15,7 @@ const state = {
   selected: -1,
   dirty: false,
   imgSize: { w: 0, h: 0 },
-  drawMode: "box",     // "box" | "circle"
+  drawMode: "circle",  // "box" | "circle" (circles give precise size — default)
 };
 
 const $ = (id) => document.getElementById(id);

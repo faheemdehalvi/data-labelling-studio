@@ -1,8 +1,14 @@
 """Batch inference: run a trained YOLO11 model over a folder of images.
 
+With a segmentation model the output is **circles** fit via
+`cv2.minEnclosingCircle` over each predicted mask — tight, shape-aware, and
+more precise than an inscribed bbox. With a detection-only model it falls
+back to inscribing a circle inside the predicted bbox.
+
 Writes:
-    <out>/annotated/*.jpg       — images with drawn boxes
-    <out>/labels/*.txt          — YOLO-format boxes per image
+    <out>/annotated/*.jpg       — images with drawn circles (+ boxes)
+    <out>/labels/*.txt          — YOLO-format square bboxes (trainable)
+    <out>/circles.csv           — cx, cy, radius per detection (pixels + norm)
     <out>/predictions.csv       — flat CSV of every detection
 """
 from __future__ import annotations
@@ -11,6 +17,8 @@ import argparse
 import csv
 from pathlib import Path
 
+import cv2
+import numpy as np
 from ultralytics import YOLO
 
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
@@ -47,11 +55,16 @@ def main() -> None:
         return
 
     model = YOLO(args.weights)
+    is_seg = getattr(model, "task", "") == "segment"
 
     csv_path = out / "predictions.csv"
-    with csv_path.open("w", newline="", encoding="utf-8") as fp:
+    circles_path = out / "circles.csv"
+    with csv_path.open("w", newline="", encoding="utf-8") as fp, \
+         circles_path.open("w", newline="", encoding="utf-8") as cfp:
         writer = csv.writer(fp)
         writer.writerow(["image", "class", "confidence", "x1", "y1", "x2", "y2"])
+        circ = csv.writer(cfp)
+        circ.writerow(["image", "class", "confidence", "cx_px", "cy_px", "r_px", "img_w", "img_h"])
 
         # stream in batches to keep memory low for 3–4k images
         for i in range(0, len(images), args.batch):
@@ -73,20 +86,32 @@ def main() -> None:
                     xyxy = r.boxes.xyxy.cpu().numpy()
                     confs = r.boxes.conf.cpu().numpy()
                     classes = r.boxes.cls.cpu().numpy().astype(int)
-                    h, w = r.orig_shape
-                    for (x1, y1, x2, y2), c, cls in zip(xyxy, confs, classes):
-                        writer.writerow([p.name, int(cls), f"{c:.4f}", f"{x1:.1f}", f"{y1:.1f}", f"{x2:.1f}", f"{y2:.1f}"])
-                        cx = (x1 + x2) / 2 / w
-                        cy = (y1 + y2) / 2 / h
-                        bw = (x2 - x1) / w
-                        bh = (y2 - y1) / h
-                        lines.append(f"{int(cls)} {cx:.6f} {cy:.6f} {bw:.6f} {bh:.6f} {c:.4f}")
+                    H, W = r.orig_shape
+                    polys = r.masks.xy if (is_seg and r.masks is not None) else [None] * len(xyxy)
+                    for (x1, y1, x2, y2), c, cls, poly in zip(xyxy, confs, classes, polys):
+                        if poly is not None and len(poly) >= 3:
+                            (ccx, ccy), radius = cv2.minEnclosingCircle(poly.astype(np.float32))
+                            cx_px, cy_px, r_px = float(ccx), float(ccy), float(radius)
+                        else:
+                            cx_px = (x1 + x2) / 2
+                            cy_px = (y1 + y2) / 2
+                            r_px = min(x2 - x1, y2 - y1) / 2
+                        writer.writerow([p.name, int(cls), f"{c:.4f}",
+                                         f"{x1:.1f}", f"{y1:.1f}", f"{x2:.1f}", f"{y2:.1f}"])
+                        circ.writerow([p.name, int(cls), f"{c:.4f}",
+                                       f"{cx_px:.1f}", f"{cy_px:.1f}", f"{r_px:.1f}", W, H])
+                        # square bbox of side 2r — keeps YOLO label trainable
+                        cx_n = cx_px / W
+                        cy_n = cy_px / H
+                        side_w = 2 * r_px / W
+                        side_h = 2 * r_px / H
+                        lines.append(f"{int(cls)} {cx_n:.6f} {cy_n:.6f} {side_w:.6f} {side_h:.6f} {c:.4f}")
                 (out / "labels" / f"{stem}.txt").write_text("\n".join(lines))
                 if args.save_images:
                     r.save(filename=str(out / "annotated" / f"{stem}.jpg"))
             print(f"processed {min(i + args.batch, len(images))}/{len(images)}")
 
-    print(f"done. CSV: {csv_path}")
+    print(f"done. CSV: {csv_path} · circles: {circles_path}")
 
 
 if __name__ == "__main__":
