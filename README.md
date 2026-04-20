@@ -84,18 +84,36 @@ Outputs:
 
 ## 5. Web app (upload → label → review)
 
-A FastAPI app lets you drag-drop images or an entire folder (up to 3500 images),
-watch live progress, browse annotated thumbnails, and download CSV / YOLO
-labels.
+A FastAPI + vanilla-JS app lets you drag-drop images or an entire folder
+(up to 3500), watch live progress, review detections in an interactive
+canvas editor (add / move / resize / delete boxes), approve images one by
+one, and export the curated dataset as a YOLO-ready zip.
 
 ```bash
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8765
 # or on Windows: run_app.bat
 ```
 
-Open http://127.0.0.1:8765 → pick files / folder → *Run detection* →
-click any thumbnail to open a modal with the annotated image and toggle
-the overlay.
+Open http://127.0.0.1:8765. Flow:
+
+1. **Upload** — drag-drop files / a folder, or use the pickers. Files stream
+   up 50 at a time with a running counter.
+2. **Run detection** — inference runs in a background task; the progress bar
+   updates live.
+3. **Gallery** — thumbnails of every annotated image, box counts, filter by
+   with/without/reviewed, sort by box count.
+4. **Review** — click any thumbnail (or hit *Start review*) to open the full
+   editor:
+   - drag on empty area → **draw** a box
+   - click a box → select; drag corners to **resize**; drag body to **move**
+   - `Delete` / `Backspace` removes the selected box
+   - `S` save · `A` approve (saves then marks reviewed and advances) ·
+     `N` / `→` next · `P` / `←` prev · `Esc` deselect
+5. **Export** — three downloads from the gallery header:
+   - *CSV* — all raw detections
+   - *Labels .zip* — every image's YOLO-format labels + CSV
+   - *Final reviewed .zip* — only images you approved, with your edited
+     labels, ready to train on (includes `classes.txt`)
 
 Endpoints:
 
@@ -104,12 +122,17 @@ Endpoints:
 | POST | `/api/jobs` | create job (conf, iou) |
 | POST | `/api/jobs/{id}/upload` | multipart file upload |
 | POST | `/api/jobs/{id}/run` | kick off inference (background) |
-| GET  | `/api/jobs/{id}` | poll status + progress |
-| GET  | `/api/jobs/{id}/images` | list results with box counts |
-| GET  | `/api/jobs/{id}/annotated/{name}.jpg` | serve annotated |
+| GET  | `/api/jobs/{id}` | poll status + progress + reviewed count |
+| GET  | `/api/jobs/{id}/images` | list results with box counts + review flag |
+| GET  | `/api/jobs/{id}/annotated/{name}.jpg` | serve annotated (auto-regen after edits) |
 | GET  | `/api/jobs/{id}/original/{name}` | serve original |
+| GET  | `/api/jobs/{id}/boxes/{stem}` | read current YOLO-format boxes |
+| PUT  | `/api/jobs/{id}/boxes/{stem}` | save edited boxes (JSON) |
+| POST | `/api/jobs/{id}/review/{stem}` | mark image reviewed |
+| DELETE | `/api/jobs/{id}/review/{stem}` | unmark |
 | GET  | `/api/jobs/{id}/download.csv` | all predictions as CSV |
-| GET  | `/api/jobs/{id}/download.zip` | zip of YOLO-format labels |
+| GET  | `/api/jobs/{id}/download.zip` | zip of all YOLO labels + CSV |
+| GET  | `/api/jobs/{id}/final.zip` | curated export: only reviewed images + labels + classes.txt |
 | DELETE | `/api/jobs/{id}` | remove a job and its files |
 
 All job data is stored under `runs/webapp/<job_id>/`.

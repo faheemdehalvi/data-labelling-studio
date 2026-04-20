@@ -8,70 +8,100 @@
 </head>
 <body>
 <header>
-  <h1>🍎 Apple Bounding-Box Labeler</h1>
-  <div class="sub">YOLO11n fine-tuned on MinneApple · upload up to 3500 images</div>
+  <div>
+    <h1>🍎 Apple Bounding-Box Labeler</h1>
+    <div class="sub">YOLO11n · upload → auto-label → review & finalize · up to 3500 images</div>
+  </div>
+  <nav class="nav">
+    <button class="tab active" data-view="gallery">Gallery</button>
+    <button class="tab" data-view="review">Review</button>
+  </nav>
 </header>
 
-<section id="uploader">
-  <div class="drop" id="drop">
-    <p>Drop images here, or:</p>
-    <div class="buttons">
-      <label class="btn"><input id="fileInput" type="file" multiple accept="image/*" hidden>Pick files</label>
-      <label class="btn"><input id="folderInput" type="file" multiple webkitdirectory directory hidden>Pick folder</label>
+<!-- ======================= GALLERY VIEW ======================= -->
+<section id="galleryView">
+  <div id="uploader">
+    <div class="drop" id="drop">
+      <p>Drop images or a folder here, or:</p>
+      <div class="buttons">
+        <label class="btn"><input id="fileInput" type="file" multiple accept="image/*" hidden>Pick files</label>
+        <label class="btn"><input id="folderInput" type="file" multiple webkitdirectory directory hidden>Pick folder</label>
+      </div>
+      <p class="hint">Supported: .jpg .jpeg .png .bmp .webp .tif · up to 3500 images per job</p>
     </div>
-    <p class="hint">Supported: .jpg .jpeg .png .bmp .webp .tif</p>
+
+    <div class="controls">
+      <label>Confidence <input id="conf" type="number" min="0.05" max="0.95" step="0.05" value="0.25"></label>
+      <label>IoU <input id="iou" type="number" min="0.1" max="0.9" step="0.05" value="0.5"></label>
+      <button id="runBtn" class="btn primary" disabled>Run detection</button>
+      <button id="resetBtn" class="btn ghost" hidden>New job</button>
+    </div>
+
+    <div id="queue" class="queue"></div>
   </div>
 
-  <div class="controls">
-    <label>Confidence <input id="conf" type="number" min="0.05" max="0.95" step="0.05" value="0.25"></label>
-    <label>IoU <input id="iou" type="number" min="0.1" max="0.9" step="0.05" value="0.5"></label>
-    <button id="runBtn" class="btn primary" disabled>Run detection</button>
-    <button id="resetBtn" class="btn ghost" hidden>New job</button>
+  <div id="progressPanel" hidden>
+    <h2>Progress</h2>
+    <div class="bar"><div id="bar"></div></div>
+    <div id="progressText" class="muted"></div>
   </div>
 
-  <div id="queue" class="queue"></div>
+  <div id="results" hidden>
+    <div class="results-head">
+      <h2>Results <span id="resultsCount" class="muted"></span> <span id="reviewedCount" class="muted"></span></h2>
+      <div class="actions">
+        <button id="reviewModeBtn" class="btn primary">Start review</button>
+        <a id="csvLink" class="btn" href="#" download>CSV</a>
+        <a id="zipLink" class="btn" href="#" download>Labels .zip</a>
+        <a id="finalLink" class="btn" href="#" download>Final reviewed .zip</a>
+      </div>
+    </div>
+    <div class="filters">
+      <label>Show <select id="filter">
+        <option value="all">all</option>
+        <option value="with">with detections</option>
+        <option value="without">no detections</option>
+        <option value="reviewed">reviewed</option>
+        <option value="unreviewed">not reviewed</option>
+      </select></label>
+      <label>Sort <select id="sort">
+        <option value="name">name</option>
+        <option value="boxes_desc">most boxes</option>
+        <option value="boxes_asc">fewest boxes</option>
+      </select></label>
+    </div>
+    <div id="grid" class="grid"></div>
+  </div>
 </section>
 
-<section id="progressPanel" hidden>
-  <h2>Progress</h2>
-  <div class="bar"><div id="bar"></div></div>
-  <div id="progressText" class="muted"></div>
-</section>
-
-<section id="results" hidden>
-  <div class="results-head">
-    <h2>Results <span id="resultsCount" class="muted"></span></h2>
-    <div>
-      <a id="csvLink" class="btn" href="#" download>Download CSV</a>
-      <a id="zipLink" class="btn" href="#" download>Download labels (.zip)</a>
+<!-- ======================= REVIEW VIEW ======================= -->
+<section id="reviewView" hidden>
+  <div class="review-toolbar">
+    <div class="review-info">
+      <span id="reviewPos" class="muted"></span>
+      <span id="reviewName"></span>
+      <span id="reviewStatus" class="badge">unreviewed</span>
+    </div>
+    <div class="review-actions">
+      <button id="prevBtn" class="btn" title="←">← Prev</button>
+      <button id="saveBtn" class="btn primary">Save</button>
+      <button id="approveBtn" class="btn primary approve">Approve ✓</button>
+      <button id="nextBtn" class="btn" title="→">Next →</button>
+      <button id="exitReviewBtn" class="btn ghost">Exit</button>
     </div>
   </div>
-  <div class="filters">
-    <label>Show <select id="filter">
-      <option value="all">all</option>
-      <option value="with">with detections</option>
-      <option value="without">no detections</option>
-    </select></label>
-    <label>Sort <select id="sort">
-      <option value="name">name</option>
-      <option value="boxes_desc">most boxes</option>
-      <option value="boxes_asc">fewest boxes</option>
-    </select></label>
+  <div class="edit-hint muted">
+    <b>Drag</b> on empty area to draw · <b>Click</b> a box to select · <b>Drag corner</b> to resize · <b>Delete / Backspace</b> to remove · <b>N / P</b> next/prev · <b>A</b> approve · <b>S</b> save
   </div>
-  <div id="grid" class="grid"></div>
+  <div class="canvas-wrap" id="canvasWrap">
+    <img id="reviewImg" alt="" />
+    <canvas id="reviewCanvas"></canvas>
+  </div>
+  <div class="review-foot muted">
+    <span id="boxCount">0 boxes</span>
+    <span id="saveStatus"></span>
+  </div>
 </section>
-
-<div id="modal" class="modal" hidden>
-  <div class="modal-inner">
-    <button class="close" id="closeModal">×</button>
-    <img id="modalImg" alt="" />
-    <div class="meta">
-      <div id="modalName"></div>
-      <div id="modalBoxes" class="muted"></div>
-      <div class="toggle"><label><input id="toggleOverlay" type="checkbox" checked> show boxes</label></div>
-    </div>
-  </div>
-</div>
 
 <script src="app.js"></script>
 </body>
